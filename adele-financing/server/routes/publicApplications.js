@@ -183,22 +183,10 @@ async function findOrCreateCustomerNow({
   const existing = await findExistingCustomer(normalizedPhone, emailValue, db)
 
   if (existing) {
-    const updates = []
-    const values = []
-    if (!existing.email && emailValue) {
-      updates.push('email = ?')
-      values.push(emailValue)
-    }
-    if (!existing.gender && gender) {
-      updates.push('gender = ?')
-      values.push(String(gender).trim())
-    }
-    if (updates.length) {
-      values.push(existing.id)
-      await db.run(`UPDATE customers SET ${updates.join(', ')} WHERE id = ?`, values)
-      const customer = await db.queryOne('SELECT * FROM customers WHERE id = ?', [existing.id])
-      return { customer, created: false }
-    }
+    // Existing customer records are strictly immutable: public applicants must
+    // not modify any existing customer information, including previously empty
+    // email or gender fields. Unverified identity matches must be reviewed by
+    // authorized staff before approval/linking.
     return { customer: existing, created: false }
   }
 
@@ -463,15 +451,9 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
     await validateUploadedFiles(req.files)
 
     const normalizedPhone = rwPhoneFull(phoneValue)
-    let existingCustomer = null
-    try {
-      existingCustomer = await findExistingCustomer(normalizedPhone, emailValue)
-    } catch (error) {
-      // Keep the application available for staff review when legacy customer
-      // records contain conflicting identities; approval will return a clear
-      // conflict instead of attaching it to an arbitrary customer.
-      if (error.code !== 'CUSTOMER_IDENTITY_CONFLICT') throw error
-    }
+    // Public applicants must not modify or automatically associate with existing
+    // customer records. All unverified identity matches must be reviewed by
+    // authorized staff during loan application review in the admin dashboard.
     const applicantName = `${firstName} ${lastName}`.trim()
     const product = await findProduct(loanType, amountValue)
     if (!product) return res.status(400).json({ error: 'No matching loan product is available right now.' })
@@ -516,7 +498,7 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
             [
               candidateId,
-              existingCustomer?.id || null,
+              null, // Unverified identity matches must be reviewed by authorized staff
               product.id,
               amountValue,
               duration,

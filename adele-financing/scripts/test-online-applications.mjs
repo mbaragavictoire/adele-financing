@@ -69,6 +69,46 @@ await runTest('SQL: duplicate window check translates cleanly', () => {
   assert.ok(text.includes('$4'))
 })
 
+await runTest('Security: findOrCreateCustomer leaves existing customer records strictly immutable', async () => {
+  const { findOrCreateCustomer } = await import('../server/routes/publicApplications.js')
+  let updateCalled = false
+  const mockDb = {
+    async queryAll() {
+      // Returns an existing customer with empty email and gender
+      return [{
+        id: 42,
+        customer_id: 'CUS-0042',
+        full_name: 'Existing Customer',
+        phone_number: '+250788111222',
+        email: null,
+        gender: null,
+      }]
+    },
+    async run() {
+      updateCalled = true
+      return { changes: 1 }
+    },
+    async queryOne() {
+      return null
+    }
+  }
+
+  const result = await findOrCreateCustomer(
+    {
+      first: 'Applicant',
+      last: 'Name',
+      email: 'newemail@example.com',
+      phone: '0788111222',
+      gender: 'Male',
+    },
+    mockDb,
+  )
+
+  assert.equal(result.created, false)
+  assert.equal(result.customer.id, 42)
+  assert.equal(updateCalled, false, 'Existing customer record must NOT be updated even with previously empty fields')
+})
+
 await runTest('Guard: FINANCIAL_OPERATIONS_ENABLED remains false when PUBLIC_APPLICATIONS_ENABLED is true', async () => {
   configureWorkerEnv({
     PUBLIC_APPLICATIONS_ENABLED: 'true',
