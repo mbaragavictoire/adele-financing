@@ -9,9 +9,11 @@
  *       service error (code: PASSWORD_CPU_UNAVAILABLE) instead of falling back to CPU-heavy
  *       bcryptjs inside the stateless Worker.
  *     - In local Node.js development: Uses bcryptjs directly.
- *  2. PBKDF2-HMAC-SHA256 for standard, memory-safe, CPU-efficient hashing (~1.5ms CPU).
- *     - Fits within standard 10ms limits and is 100% backward/forward compatible with the
- *       existing database schema.
+ *  2. PBKDF2-HMAC-SHA256 for standard, memory-safe, CPU-efficient hashing.
+ *     - Uses native WebCrypto (globalThis.crypto.subtle) when available for asynchronous,
+ *       hardware-accelerated hashing that never blocks the isolate event loop.
+ *     - Falls back to node:crypto when WebCrypto is unavailable.
+ *     - 100% backward/forward compatible with the existing database schema.
  *
  * Ensures full backward compatibility so existing administrators (Amouram) and staff
  * can sign in without credential resets or account lockouts.
@@ -46,7 +48,33 @@ export async function hashPassword(password) {
     throw new Error('Password must be a non-empty string')
   }
 
-  const salt = crypto.randomBytes(16).toString('hex')
+  const saltBytes = new Uint8Array(16)
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(saltBytes)
+  } else {
+    const buf = crypto.randomBytes(16)
+    saltBytes.set(buf)
+  }
+  const salt = Buffer.from(saltBytes).toString('hex')
+
+  if (globalThis.crypto?.subtle) {
+    const enc = new TextEncoder()
+    const keyMaterial = await globalThis.crypto.subtle.importKey(
+      'raw',
+      enc.encode(password),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits'],
+    )
+    const derived = await globalThis.crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: enc.encode(salt), iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+      keyMaterial,
+      KEY_LENGTH * 8,
+    )
+    const derivedHex = Buffer.from(derived).toString('hex')
+    return `pbkdf2$${DIGEST}$${PBKDF2_ITERATIONS}$${salt}$${derivedHex}`
+  }
+
   return new Promise((resolve, reject) => {
     crypto.pbkdf2(password, salt, PBKDF2_ITERATIONS, KEY_LENGTH, DIGEST, (err, derivedKey) => {
       if (err) return reject(err)
@@ -108,6 +136,26 @@ export async function verifyPassword(password, storedHash, options = {}) {
     const [, digest, iterStr, salt, expectedKeyHex] = parts
     const iterations = parseInt(iterStr, 10)
     if (isNaN(iterations) || iterations < 1000) return false
+
+    if (globalThis.crypto?.subtle) {
+      const enc = new TextEncoder()
+      const keyMaterial = await globalThis.crypto.subtle.importKey(
+        'raw',
+        enc.encode(String(password)),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveBits'],
+      )
+      const derived = await globalThis.crypto.subtle.deriveBits(
+        { name: 'PBKDF2', salt: enc.encode(salt), iterations, hash: 'SHA-256' },
+        keyMaterial,
+        Buffer.from(expectedKeyHex, 'hex').length * 8,
+      )
+      const derivedBuffer = Buffer.from(derived)
+      const expectedBuffer = Buffer.from(expectedKeyHex, 'hex')
+      if (derivedBuffer.length !== expectedBuffer.length) return false
+      return crypto.timingSafeEqual(derivedBuffer, expectedBuffer)
+    }
 
     return new Promise((resolve) => {
       crypto.pbkdf2(String(password), salt, iterations, Buffer.from(expectedKeyHex, 'hex').length, digest, (err, derivedKey) => {

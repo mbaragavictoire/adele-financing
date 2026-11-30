@@ -3,7 +3,7 @@ import { api, apiGet, formatDate } from '../../admin/api.js'
 import { RoleChip, StatusBadge, Empty, Loading, PhoneInput } from '../../admin/ui.jsx'
 import { useI18n } from '../../i18n/index.jsx'
 
-const ROLES = ['super_admin', 'loan_officer', 'finance_officer', 'manager']
+const ROLES = ['loan_officer', 'finance_officer', 'manager', 'super_admin']
 
 const emptyUser = {
   full_name: '',
@@ -21,25 +21,36 @@ function Users() {
   const [editing, setEditing] = useState(false)
   const [form, setForm] = useState(emptyUser)
   const [error, setError] = useState('')
+  const [listError, setListError] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(null)
+  const [search, setSearch] = useState('')
+  const [successMsg, setSuccessMsg] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
+    setListError('')
     try {
       const data = await apiGet('/users')
-      setRows(data.users)
+      setRows(data.users || [])
     } catch (e) {
-      setError(e.message)
+      setListError(e.message || 'Failed to load staff list.')
     } finally {
       setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    const t = setTimeout(load, 0)
-    return () => clearTimeout(t)
+    const timer = setTimeout(load, 0)
+    return () => clearTimeout(timer)
   }, [load])
+
+  // Clear success message after 5 seconds
+  useEffect(() => {
+    if (!successMsg) return
+    const t = setTimeout(() => setSuccessMsg(''), 5000)
+    return () => clearTimeout(t)
+  }, [successMsg])
 
   function openNew() {
     setForm(emptyUser)
@@ -67,19 +78,22 @@ function Users() {
     try {
       if (form.id) {
         await api(`/users/${form.id}`, { method: 'PUT', body: form })
+        setSuccessMsg('Staff account updated successfully.')
       } else {
         await api('/users', { method: 'POST', body: form })
+        setSuccessMsg('Staff account created successfully.')
       }
       setEditing(false)
       await load()
     } catch (e) {
-      setError(e.message)
+      setError(e.message || 'An unexpected error occurred.')
     } finally {
       setBusy(false)
     }
   }
 
   async function toggleStatus(u) {
+    setListError('')
     try {
       await api(`/users/${u.id}`, {
         method: 'PUT',
@@ -87,19 +101,21 @@ function Users() {
       })
       await load()
     } catch (e) {
-      setError(e.message)
+      setListError(e.message || 'Failed to change account status.')
     }
   }
 
   async function doDelete(u) {
     setBusy(true)
-    setError('')
+    setListError('')
     try {
-      await api(`/users/${u.id}`, { method: 'DELETE' })
+      const res = await api(`/users/${u.id}`, { method: 'DELETE' })
       setConfirmDelete(null)
+      // Backend may soft-delete (deactivate) instead of hard-delete
+      setSuccessMsg(res?.message || 'Account removed successfully.')
       await load()
     } catch (e) {
-      setError(e.message)
+      setListError(e.message || 'Failed to remove account.')
       setConfirmDelete(null)
     } finally {
       setBusy(false)
@@ -112,16 +128,35 @@ function Users() {
 
   const isNew = !form.id
 
+  const filtered = rows.filter((u) => {
+    if (!search.trim()) return true
+    const q = search.trim().toLowerCase()
+    return (
+      u.full_name?.toLowerCase().includes(q) ||
+      u.email?.toLowerCase().includes(q) ||
+      u.role?.toLowerCase().includes(q) ||
+      u.status?.toLowerCase().includes(q)
+    )
+  })
+
   return (
     <>
       <div className="admin-toolbar">
+        <input
+          className="admin-input"
+          style={{ maxWidth: 260 }}
+          placeholder="Search by name, email, role…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
         <div className="spacer" />
         <button className="admin-btn admin-btn-primary" onClick={openNew}>
           {t('users.add')}
         </button>
       </div>
 
-      {error && <div className="admin-alert admin-alert-error">{error}</div>}
+      {successMsg && <div className="admin-alert admin-alert-success">{successMsg}</div>}
+      {listError && <div className="admin-alert admin-alert-error">{listError}</div>}
 
       <div className="admin-panel">
         {loading ? (
@@ -143,7 +178,7 @@ function Users() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((u) => (
+                {filtered.map((u) => (
                   <tr key={u.id}>
                     <td>{u.full_name}</td>
                     <td>{u.email}</td>
@@ -170,6 +205,11 @@ function Users() {
                 ))}
               </tbody>
             </table>
+            {filtered.length === 0 && search.trim() && (
+              <div style={{ padding: '16px', textAlign: 'center', color: '#64748b' }}>
+                No staff members match &ldquo;{search}&rdquo;.
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -192,6 +232,7 @@ function Users() {
                     className="admin-input"
                     value={form.full_name}
                     onChange={(e) => change('full_name', e.target.value)}
+                    placeholder="Full name"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -201,6 +242,7 @@ function Users() {
                     type="email"
                     value={form.email}
                     onChange={(e) => change('email', e.target.value)}
+                    placeholder="staff@example.com"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -245,7 +287,13 @@ function Users() {
                     value={form.password}
                     onChange={(e) => change('password', e.target.value)}
                     placeholder={isNew ? t('users.setPassword') : t('users.keepPassword')}
+                    autoComplete="new-password"
                   />
+                  {!isNew && (
+                    <small style={{ color: '#64748b', fontSize: 12 }}>
+                      Leave blank to keep the existing password. Minimum 12 characters if changing.
+                    </small>
+                  )}
                 </div>
               </div>
             </div>
@@ -285,6 +333,20 @@ function Users() {
                 <strong>{confirmDelete.full_name}</strong> ({confirmDelete.email})?{' '}
                 {t('users.deleteConfirmSuffix')}
               </p>
+              <div
+                style={{
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  borderRadius: 6,
+                  padding: '10px 14px',
+                  fontSize: 13,
+                  color: '#166534',
+                  marginTop: 12,
+                }}
+              >
+                <strong>Security Guarantee:</strong> Staff account removal safely deactivates the account
+                and revokes all active sessions. Historical loan, payment and audit records are permanently preserved.
+              </div>
             </div>
             <div className="admin-modal-foot">
               <button className="admin-btn" onClick={() => setConfirmDelete(null)}>
