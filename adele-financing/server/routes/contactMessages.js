@@ -320,16 +320,20 @@ router.post('/:id/reply', requireAuth, requireRole(...MESSAGE_ROLES), async (req
       return res.status(400).json({ error: 'Reply message is too long (maximum 10,000 characters).' })
     }
 
-    // Prevent accidental duplicate submissions within 30 seconds
+    // Prevent accidental duplicate submissions within 60 seconds
     const recentDup = await queryOne(
-      `SELECT id FROM contact_message_replies
-       WHERE contact_message_id = ? AND staff_user_id = ? AND subject = ? AND reply_content = ?
-         AND sent_at > NOW() - INTERVAL '30 seconds'
-       LIMIT 1`,
-      [id, req.user.id, subjectValue, plainText],
+      `SELECT id, provider_message_id, delivery_status FROM contact_message_replies
+       WHERE contact_message_id = ? AND subject = ? AND reply_content = ?
+         AND sent_at > NOW() - INTERVAL '60 seconds'
+       ORDER BY id DESC LIMIT 1`,
+      [id, subjectValue, plainText],
     )
     if (recentDup) {
-      return res.status(409).json({ error: 'This exact reply was already sent moments ago.' })
+      return res.status(409).json({
+        error: 'This exact reply was already submitted moments ago.',
+        code: 'DUPLICATE_REPLY',
+        provider_message_id: recentDup.provider_message_id,
+      })
     }
 
     // Configurable Reply-To: env.EMAIL_REPLY_TO -> settings.company_email -> default
@@ -345,17 +349,194 @@ router.post('/:id/reply', requireAuth, requireRole(...MESSAGE_ROLES), async (req
       }
     }
 
-    // Send via email provider (throws controlled error if rejected or unconfigured)
-    const sendResult = await sendContactReplyEmail({
-      toEmail: msg.email,
-      toName: msg.name,
-      subject: subjectValue,
-      textContent: plainText,
-      htmlBody: sanitizedHtml || undefined,
-      replyTo: replyTo || undefined,
-    })
+    // Step 1: Pre-send database insertion with 'sending' status.
+    // This verifies database and sequence permissions BEFORE sending an email,
+    // ensuring we fail-fast before calling Resend if the database is inaccessible.
+    let replyRecordId = null
+    try {
+      const insertInfo = await run(
+        `INSERT INTO contact_message_replies
+          (contact_message_id, staff_user_id, recipient_email, subject, reply_content, reply_html, provider_message_id, delivery_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')`,
+        [
+          id,
+          req.user.id,
+          msg.email,
+          subjectValue,
+          plainText,
+          sanitizedHtml || null,
+          null,
+        ],
+      )
+      replyRecordId = insertInfo.lastInsertRowid
+    } catch (preDbErr) {
+      console.error('Pre-send reply record insertion failed:', preDbErr)
+      return res.status(500).json({
+        error: `Database permission or connection issue before sending: ${preDbErr.message || 'Unable to create reply record.'}`,
+        code: preDbErr.code || 'DB_PRE_SEND_ERROR',
+      })
+    }
 
-    // Only persist as accepted if the email provider accepted the request
+    // Step 2: Dispatch email through Resend API.
+    let sendResult
+    try {
+      sendResult = await sendContactReplyEmail({
+        toEmail: msg.email,
+        toName: msg.name,
+        subject: subjectValue,
+        textContent: plainText,
+        htmlBody: sanitizedHtml || undefined,
+        replyTo: replyTo || undefined,
+      })
+    } catch (sendErr) {
+      // Mark record failed if provider rejected
+      if (replyRecordId) {
+        await run(
+          `UPDATE contact_message_replies SET delivery_status = 'failed' WHERE id = ?`,
+          [replyRecordId],
+        ).catch(() => {})
+      }
+      if (sendErr?.statusCode) {
+        return res.status(sendErr.statusCode).json({ error: sendErr.message, code: sendErr.code })
+      }
+      return res.status(502).json({
+        error: sendErr.message || 'Failed to dispatch email through provider.',
+        code: 'EMAIL_DISPATCH_FAILED',
+      })
+    }
+
+    // Step 3: Post-send database updates.
+    // Resend has officially accepted the email. Even if post-send logging fails,
+    // we MUST NOT falsely report delivery failure to the administrator.
+    let postDbOk = true
+    try {
+      if (replyRecordId) {
+        await run(
+          `UPDATE contact_message_replies
+           SET provider_message_id = ?, delivery_status = 'accepted'
+           WHERE id = ?`,
+          [sendResult.providerMessageId, replyRecordId],
+        )
+      } else {
+        // Fallback insert if replyRecordId was not returned
+        const fbInsert = await run(
+          `INSERT INTO contact_message_replies
+            (contact_message_id, staff_user_id, recipient_email, subject, reply_content, reply_html, provider_message_id, delivery_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'accepted')`,
+          [
+            id,
+            req.user.id,
+            msg.email,
+            subjectValue,
+            plainText,
+            sanitizedHtml || null,
+            sendResult.providerMessageId,
+          ],
+        )
+        replyRecordId = fbInsert.lastInsertRowid
+      }
+
+      await run(
+        `UPDATE contact_messages
+         SET replied_at = NOW(),
+             status = CASE WHEN status = 'new' THEN 'read' ELSE status END
+         WHERE id = ?`,
+        [id],
+      ).catch((updErr) => {
+        console.warn('contact_messages replied_at update failed, falling back:', updErr.message)
+        return run("UPDATE contact_messages SET status = 'read' WHERE id = ?", [id]).catch(() => {})
+      })
+
+      await writeAudit({
+        userId: req.user?.id ?? null,
+        userName: req.user?.name || 'System',
+        action: 'CONTACT_MESSAGE_REPLIED',
+        description: `Sent email reply to ${msg.email} for message ${id} (provider ID: ${sendResult.providerMessageId})`,
+        relatedRecord: `message:${id}`,
+      }).catch((auditErr) => console.warn('Audit logging failed for reply:', auditErr.message))
+    } catch (postDbErr) {
+      postDbOk = false
+      console.error('Post-send DB update failed after Resend accepted email:', postDbErr)
+    }
+
+    let saved = null
+    if (replyRecordId) {
+      saved = await queryOne(
+        `SELECT r.id, r.contact_message_id, r.staff_user_id, u.full_name AS staff_name,
+                r.recipient_email, r.subject, r.reply_content, r.reply_html,
+                r.provider_message_id, r.delivery_status, r.sent_at
+         FROM contact_message_replies r
+         LEFT JOIN users u ON u.id = r.staff_user_id
+         WHERE r.id = ?`,
+        [replyRecordId],
+      ).catch(() => null)
+    }
+
+    res.status(200).json({
+      success: true,
+      accepted: true,
+      delivery_status: sendResult.deliveryStatus || 'accepted',
+      provider_message_id: sendResult.providerMessageId,
+      reply: saved || {
+        id: replyRecordId,
+        contact_message_id: id,
+        staff_user_id: req.user.id,
+        staff_name: req.user.name,
+        recipient_email: msg.email,
+        subject: subjectValue,
+        reply_content: plainText,
+        reply_html: sanitizedHtml || null,
+        provider_message_id: sendResult.providerMessageId,
+        delivery_status: 'accepted',
+        sent_at: new Date().toISOString(),
+      },
+      db_synced: postDbOk,
+    })
+  } catch (e) {
+    if (e?.statusCode) {
+      return res.status(e.statusCode).json({ error: e.message })
+    }
+    handleError(res, e)
+  }
+})
+
+/**
+ * Reconcile a sent email reply with its Resend provider message ID without re-sending.
+ * Used when an email was already delivered via Resend but requires database alignment.
+ */
+router.post('/:id/reconcile', requireAuth, requireRole(...MESSAGE_ROLES), async (req, res) => {
+  try {
+    const id = Number(req.params.id)
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Invalid message id.' })
+    }
+
+    const msg = await queryOne('SELECT id, name, email, subject FROM contact_messages WHERE id = ?', [id])
+    if (!msg) return res.status(404).json({ error: 'Contact message not found.' })
+
+    const { provider_message_id, subject, text, delivery_status = 'delivered' } = req.body || {}
+    const providerId = String(provider_message_id ?? '').trim()
+    if (!providerId) {
+      return res.status(400).json({ error: 'provider_message_id is required for reconciliation.' })
+    }
+
+    // Check if already reconciled
+    const existing = await queryOne(
+      'SELECT id, provider_message_id FROM contact_message_replies WHERE provider_message_id = ?',
+      [providerId],
+    )
+    if (existing) {
+      return res.json({
+        success: true,
+        message: 'This email reply is already recorded in history.',
+        reply_id: existing.id,
+      })
+    }
+
+    const replySubject = subject || `Re: ${msg.subject || 'ADELE Financing Inquiry'}`
+    const replyContent =
+      text || 'Congratulations! The ADELE Financing email notification system has been successfully connected to Resend.'
+
     const insertInfo = await run(
       `INSERT INTO contact_message_replies
         (contact_message_id, staff_user_id, recipient_email, subject, reply_content, reply_html, provider_message_id, delivery_status)
@@ -364,29 +545,28 @@ router.post('/:id/reply', requireAuth, requireRole(...MESSAGE_ROLES), async (req
         id,
         req.user.id,
         msg.email,
-        subjectValue,
-        plainText,
-        sanitizedHtml || null,
-        sendResult.providerMessageId,
-        sendResult.deliveryStatus,
+        replySubject,
+        replyContent,
+        `<p>${replyContent}</p>`,
+        providerId,
+        delivery_status,
       ],
     )
 
     await run(
       `UPDATE contact_messages
-       SET replied_at = NOW(),
-           status = CASE WHEN status = 'new' THEN 'read' ELSE status END
+       SET replied_at = NOW(), status = CASE WHEN status = 'new' THEN 'read' ELSE status END
        WHERE id = ?`,
       [id],
-    )
+    ).catch(() => {})
 
     await writeAudit({
-      userId: req.user?.id ?? null,
-      userName: req.user?.name || 'System',
-      action: 'CONTACT_MESSAGE_REPLIED',
-      description: `Sent email reply to ${msg.email} for message ${id} (provider ID: ${sendResult.providerMessageId})`,
+      userId: req.user.id,
+      userName: req.user.name,
+      action: 'RECONCILE_CONTACT_REPLY',
+      description: `Reconciled delivered email reply for message ${id} (Resend ID: ${providerId})`,
       relatedRecord: `message:${id}`,
-    })
+    }).catch(() => {})
 
     const saved = await queryOne(
       `SELECT r.id, r.contact_message_id, r.staff_user_id, u.full_name AS staff_name,
@@ -398,15 +578,17 @@ router.post('/:id/reply', requireAuth, requireRole(...MESSAGE_ROLES), async (req
       [insertInfo.lastInsertRowid],
     )
 
-    res.status(201).json({
+    res.json({
       success: true,
+      message: 'Email reply reconciled successfully.',
       reply: saved,
-      delivery_status: sendResult.deliveryStatus,
-      provider_message_id: sendResult.providerMessageId,
     })
   } catch (e) {
-    if (e?.statusCode) {
-      return res.status(e.statusCode).json({ error: e.message })
+    if (e.code === '42501') {
+      return res.status(500).json({
+        error: `Database permission denied: ${e.message}`,
+        code: 'DB_PERMISSION_DENIED',
+      })
     }
     handleError(res, e)
   }

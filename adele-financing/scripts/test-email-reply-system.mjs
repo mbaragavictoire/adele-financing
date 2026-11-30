@@ -146,5 +146,26 @@ await runTest('sendContactReplyEmail throws EMAIL_PROVIDER_REJECTED when Resend 
   assert.equal(caught.statusCode, 422)
 })
 
+await runTest('translateSql qualifies contact_message_replies pre-send INSERT with RETURNING id', () => {
+  const sql = `INSERT INTO contact_message_replies (contact_message_id, staff_user_id, recipient_email, subject, reply_content, reply_html, provider_message_id, delivery_status) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')`
+  const { text } = translateSql(sql, false)
+  assert.ok(text.includes('"adele_private"."contact_message_replies"'))
+  assert.ok(text.endsWith('RETURNING id'))
+})
+
+await runTest('translateSql qualifies post-send UPDATE with provider_message_id and delivery_status', () => {
+  const sql = `UPDATE contact_message_replies SET provider_message_id = ?, delivery_status = 'accepted' WHERE id = ?`
+  const { text } = translateSql(sql, false)
+  assert.ok(text.includes('"adele_private"."contact_message_replies"'))
+  assert.ok(text.includes('delivery_status = \'accepted\''))
+})
+
+await runTest('translateSql qualifies reconcile INSERT statement', () => {
+  const sql = `INSERT INTO contact_message_replies (contact_message_id, staff_user_id, recipient_email, subject, reply_content, reply_html, provider_message_id, delivery_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  const { text } = translateSql(sql, false)
+  assert.ok(text.includes('"adele_private"."contact_message_replies"'))
+  assert.ok(text.endsWith('RETURNING id'))
+})
+
 console.log(`\nEmail Reply System Tests: ${passed} passed, ${failed} failed`)
 if (failed > 0) process.exit(1)

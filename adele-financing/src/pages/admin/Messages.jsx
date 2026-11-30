@@ -53,6 +53,12 @@ function Messages() {
   const sendingRef = useRef(false)
   const editorRef = useRef(null)
 
+  // Reconciliation modal state (for emails already accepted by Resend)
+  const [reconcileTarget, setReconcileTarget] = useState(null)
+  const [reconcileProviderId, setReconcileProviderId] = useState('')
+  const [reconcileError, setReconcileError] = useState('')
+  const [reconcileBusy, setReconcileBusy] = useState(false)
+
   const load = useCallback(async () => {
     setLoading(true)
     try {
@@ -176,6 +182,10 @@ function Messages() {
       )
       setReplyTarget(null)
 
+      if (res.reply) {
+        setReplies((prev) => [res.reply, ...prev.filter((r) => r.id !== res.reply.id)])
+      }
+
       if (open?.id === replyTarget.id) {
         setOpen((prev) =>
           prev
@@ -195,6 +205,42 @@ function Messages() {
     } finally {
       sendingRef.current = false
       setSending(false)
+    }
+  }
+
+  async function handleReconcileSubmit(e) {
+    e.preventDefault()
+    if (!reconcileTarget || reconcileBusy) return
+    const pid = reconcileProviderId.trim()
+    if (!pid) {
+      setReconcileError('Please enter the Resend Provider Message ID.')
+      return
+    }
+    setReconcileBusy(true)
+    setReconcileError('')
+    try {
+      const res = await api(`/contact/${reconcileTarget.id}/reconcile`, {
+        method: 'POST',
+        body: {
+          provider_message_id: pid,
+          delivery_status: 'delivered',
+        },
+      })
+      setSuccessMsg(`Email reply reconciled successfully (${pid.slice(0, 16)}...)`)
+      setReconcileTarget(null)
+      setReconcileProviderId('')
+      if (res.reply) {
+        setReplies((prev) => [res.reply, ...prev.filter((r) => r.id !== res.reply.id)])
+      }
+      if (open?.id === reconcileTarget.id) {
+        setOpen((prev) => (prev ? { ...prev, replied_at: new Date().toISOString(), status: 'read' } : null))
+        await loadReplies(reconcileTarget.id)
+      }
+      await load()
+    } catch (err) {
+      setReconcileError(err.message || 'Failed to reconcile reply.')
+    } finally {
+      setReconcileBusy(false)
     }
   }
 
@@ -285,7 +331,21 @@ function Messages() {
           <div className="message-detail-body">{open.message}</div>
 
           <div className="reply-history-section">
-            <h4 className="reply-history-title">{t('messages.historyTitle')}</h4>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+              <h4 className="reply-history-title" style={{ margin: 0 }}>{t('messages.historyTitle')}</h4>
+              <button
+                type="button"
+                className="admin-btn admin-btn-sm"
+                style={{ fontSize: 12 }}
+                onClick={() => {
+                  setReconcileTarget(open)
+                  setReconcileProviderId('')
+                  setReconcileError('')
+                }}
+              >
+                🔗 Reconcile Resend Delivery
+              </button>
+            </div>
             {repliesLoading ? (
               <div className="text-muted" style={{ fontSize: 13 }}>
                 {t('messages.historyLoading')}
@@ -307,6 +367,11 @@ function Messages() {
                         {deliveryStatusLabel(r.delivery_status, t)}
                       </span>
                     </div>
+                    {r.provider_message_id && (
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'monospace', margin: '2px 0 6px' }}>
+                        Resend ID: {r.provider_message_id}
+                      </div>
+                    )}
                     <div className="reply-history-subject">{r.subject}</div>
                     {r.reply_html ? (
                       <div
@@ -521,6 +586,67 @@ function Messages() {
                 >
                   {sending && <span className="reply-spinner" aria-hidden="true" />}
                   {sending ? t('messages.sending') : t('messages.sendEmail')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {reconcileTarget && (
+        <div
+          className="admin-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !reconcileBusy) setReconcileTarget(null)
+          }}
+        >
+          <div className="admin-modal" style={{ maxWidth: 520 }}>
+            <div className="admin-modal-head">
+              <h2>Reconcile Delivered Email</h2>
+              <button
+                type="button"
+                className="admin-modal-close"
+                disabled={reconcileBusy}
+                onClick={() => setReconcileTarget(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleReconcileSubmit}>
+              <div className="admin-modal-body">
+                <p style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>
+                  If an email was already accepted and delivered through Resend, paste its Resend Provider Message ID below to record it in the reply history without resending.
+                </p>
+                {reconcileError && <div className="admin-alert admin-alert-error">{reconcileError}</div>}
+                <div className="admin-form-group">
+                  <label>Resend Provider Message ID</label>
+                  <input
+                    type="text"
+                    className="admin-input"
+                    placeholder="e.g. 49a3999c-0ce1-4ea6-ab68-af69f11720ee"
+                    value={reconcileProviderId}
+                    onChange={(e) => setReconcileProviderId(e.target.value)}
+                    required
+                    autoFocus
+                  />
+                </div>
+              </div>
+              <div className="admin-modal-foot">
+                <button
+                  type="button"
+                  className="admin-btn"
+                  disabled={reconcileBusy}
+                  onClick={() => setReconcileTarget(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="admin-btn admin-btn-primary"
+                  disabled={reconcileBusy || !reconcileProviderId.trim()}
+                >
+                  {reconcileBusy ? 'Recording…' : 'Record Delivered Reply'}
                 </button>
               </div>
             </form>
