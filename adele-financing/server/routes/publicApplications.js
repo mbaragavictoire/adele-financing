@@ -232,27 +232,45 @@ async function findOrCreateCustomerNow({
   throw new Error('Could not allocate a unique customer reference. Please try again.')
 }
 
-async function findProduct(loanType, amount) {
-  const name = LOAN_TYPE_TO_PRODUCT[loanType]
+export async function resolveProduct({ loanProductId, loanType, amount }) {
   const amountValue = Number(amount)
-  if (name) {
-    const product = await queryOne(
-      "SELECT * FROM loan_products WHERE name = ? AND status = 'active' ORDER BY id LIMIT 1",
-      [name],
+  let product = null
+
+  // 1. By ID if provided
+  if (loanProductId !== undefined && loanProductId !== null && String(loanProductId).trim() !== '') {
+    product = await queryOne(
+      "SELECT * FROM loan_products WHERE id = ? AND status = 'active' LIMIT 1",
+      [Number(loanProductId)],
     )
-    if (!product) return null
-    const minAmount = Number(product.min_amount) || 0
-    const maxAmount = Number(product.max_amount) || 0
-    if (amountValue < minAmount || (maxAmount > 0 && amountValue > maxAmount)) return null
-    return product
   }
-  return queryOne(
-    `SELECT * FROM loan_products
-     WHERE status = 'active' AND min_amount <= ?
-       AND (max_amount = 0 OR max_amount >= ?)
-     ORDER BY min_amount DESC LIMIT 1`,
-    [amountValue, amountValue],
-  )
+
+  // 2. By name or code mapping
+  if (!product && loanType) {
+    const rawType = String(loanType).trim()
+    const mappedName = LOAN_TYPE_TO_PRODUCT[rawType] || rawType
+    product = await queryOne(
+      "SELECT * FROM loan_products WHERE (LOWER(name) = LOWER(?) OR LOWER(name) = LOWER(?)) AND status = 'active' ORDER BY id LIMIT 1",
+      [mappedName, rawType],
+    )
+  }
+
+  // 3. Fallback: match by amount if only active product or best fit
+  if (!product && Number.isFinite(amountValue) && amountValue > 0) {
+    product = await queryOne(
+      `SELECT * FROM loan_products
+       WHERE status = 'active' AND min_amount <= ?
+         AND (max_amount = 0 OR max_amount >= ?)
+       ORDER BY min_amount DESC LIMIT 1`,
+      [amountValue, amountValue],
+    )
+  }
+
+  return product
+}
+
+// Backwards-compatibility alias
+export async function findProduct(loanType, amount) {
+  return resolveProduct({ loanType, amount })
 }
 
 const MAX_TOTAL_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -381,7 +399,20 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
       })
     }
 
-    const { first, last, email, phone, amount, loanType, date, monthly, message, submissionToken } = req.body || {}
+    const {
+      first,
+      last,
+      email,
+      phone,
+      amount,
+      loanType,
+      loan_product_id,
+      loanProductId,
+      date,
+      monthly,
+      message,
+      submissionToken,
+    } = req.body || {}
     const firstName = String(first ?? '').trim()
     const lastName = String(last ?? '').trim()
     const emailValue = String(email ?? '').trim()
@@ -432,7 +463,9 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
     if (!Number.isFinite(amountValue) || amountValue < 1000) {
       return res.status(400).json({ error: 'Loan amount must be at least 1,000 RWF.' })
     }
-    if (!loanType) return res.status(400).json({ error: 'Please select a loan type.' })
+    if (!loanType && !loan_product_id && !loanProductId) {
+      return res.status(400).json({ error: 'Please select a loan product.' })
+    }
     if (!Number.isInteger(duration) || duration < 1) {
       return res.status(400).json({ error: 'Invalid repayment period.' })
     }
@@ -455,13 +488,43 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
     // customer records. All unverified identity matches must be reviewed by
     // authorized staff during loan application review in the admin dashboard.
     const applicantName = `${firstName} ${lastName}`.trim()
-    const product = await findProduct(loanType, amountValue)
-    if (!product) return res.status(400).json({ error: 'No matching loan product is available right now.' })
-    // Duration is capped by the selected product's configured term, matching
-    // the internal application flow (previously hard-capped at 6 months).
-    const productMaxDuration = Number(product.max_duration) || 6
-    if (duration > productMaxDuration) {
-      return res.status(400).json({ error: `The repayment period cannot be more than ${productMaxDuration} months.` })
+    const chosenProductId = loan_product_id || loanProductId
+    const product = await resolveProduct({
+      loanProductId: chosenProductId,
+      loanType,
+      amount: amountValue,
+    })
+    if (!product) {
+      return res.status(400).json({
+        error: 'The selected loan product is not available. Please select an active loan product.',
+        invalid_product: true,
+      })
+    }
+
+    const minAmount = Number(product.min_amount) || 0
+    const maxAmount = Number(product.max_amount) || 0
+    if (minAmount > 0 && amountValue < minAmount) {
+      return res.status(400).json({
+        error: `The loan amount must be at least ${minAmount.toLocaleString()} RWF for ${product.name}.`,
+      })
+    }
+    if (maxAmount > 0 && amountValue > maxAmount) {
+      return res.status(400).json({
+        error: `The loan amount cannot exceed ${maxAmount.toLocaleString()} RWF for ${product.name}.`,
+      })
+    }
+
+    const minDuration = Number(product.min_duration) || 1
+    const maxDuration = Number(product.max_duration) || 6
+    if (minDuration > 0 && duration < minDuration) {
+      return res.status(400).json({
+        error: `The repayment period must be at least ${minDuration} month(s) for ${product.name}.`,
+      })
+    }
+    if (maxDuration > 0 && duration > maxDuration) {
+      return res.status(400).json({
+        error: `The repayment period cannot be more than ${maxDuration} months for ${product.name}.`,
+      })
     }
 
     // Prevent accidental double-submissions within 2 minutes for identical details

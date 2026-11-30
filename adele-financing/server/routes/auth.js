@@ -2,7 +2,7 @@ import { Router } from 'express'
 import crypto from 'node:crypto'
 import { queryOne, run } from '../db.js'
 import { requireAuth } from '../auth.js'
-import { hashPassword, hashPasswordSync, verifyPassword } from '../crypto.js'
+import { hashPassword, verifyPassword } from '../crypto.js'
 import { sendPasswordResetEmail } from '../email.js'
 import {
   createSession,

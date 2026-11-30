@@ -13,7 +13,9 @@ function getSafeDirname() {
   if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url.startsWith('file:')) {
     try {
       return path.dirname(fileURLToPath(import.meta.url))
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
   if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
     return process.cwd()
@@ -107,7 +109,9 @@ app.get('/api/health', async (req, res) => {
   if (isDatabaseConfigured()) {
     try {
       dbOk = await pingDatabase()
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   }
   res.status(200).json({
     status: 'ok',
@@ -232,7 +236,10 @@ if (!isWorkersRuntime && process.env.NODE_ENV !== 'test' && !process.env.CF_PAGE
     pruneSessions().catch(() => {})
     const t2 = setInterval(() => pruneSessions().catch(() => {}), 60 * 60 * 1000)
     if (t2.unref) t2.unref()
-  } catch {}
+  } catch {
+    /* ignore */
+  }
 }
 
+export { awaitBoot, markBootReady }
 export default app

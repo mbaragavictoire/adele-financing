@@ -1,9 +1,10 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import '../pages.css'
 import { PhoneInput } from '../admin/ui.jsx'
 import { isValidRwPhone, rwPhoneFull } from '../admin/phone.js'
 import { isValidName, stripInvalidNameChars } from '../admin/name.js'
-import { apiUrl } from '../admin/api.js'
+import { apiUrl, formatCurrency } from '../admin/api.js'
 import { useI18n } from '../i18n/index.jsx'
 
 const MAX_FILES = 5
@@ -23,6 +24,7 @@ const getInitialForm = () => ({
   email: '',
   phone: '',
   amount: '',
+  loan_product_id: '',
   loanType: '',
   date: new Date().toISOString().slice(0, 10),
   monthly: '',
@@ -32,7 +34,10 @@ const getInitialForm = () => ({
 
 function Apply() {
   const { t } = useI18n()
+  const [searchParams] = useSearchParams()
   const [form, setForm] = useState(getInitialForm)
+  const [products, setProducts] = useState([])
+  const [loadingProducts, setLoadingProducts] = useState(true)
   const [files, setFiles] = useState([])
   const [fileError, setFileError] = useState('')
   const [submitted, setSubmitted] = useState(false)
@@ -46,6 +51,53 @@ function Apply() {
   const today = new Date().toISOString().slice(0, 10)
   const numericOnly = (value) => value.replace(/[^\d]/g, '')
 
+  // Load database-backed active loan products dynamically
+  useEffect(() => {
+    let cancelled = false
+    async function loadProducts() {
+      setLoadingProducts(true)
+      try {
+        const res = await fetch(apiUrl('/loan-products/public'))
+        const data = await res.json().catch(() => ({}))
+        if (!cancelled && Array.isArray(data?.loanProducts)) {
+          setProducts(data.loanProducts)
+
+          // Preselect product if passed in URL (?product=ID or ?type=name)
+          const paramProduct = searchParams.get('product') || searchParams.get('type')
+          if (paramProduct) {
+            const found = data.loanProducts.find(
+              (p) => String(p.id) === paramProduct || p.name.toLowerCase() === paramProduct.toLowerCase(),
+            )
+            if (found) {
+              setForm((prev) => ({
+                ...prev,
+                loan_product_id: String(found.id),
+                loanType: found.name,
+              }))
+            }
+          }
+        }
+      } catch {
+        // Fallback handled gracefully
+      } finally {
+        if (!cancelled) setLoadingProducts(false)
+      }
+    }
+    loadProducts()
+    return () => {
+      cancelled = true
+    }
+  }, [searchParams])
+
+  const selectedProduct = products.find(
+    (p) => String(p.id) === String(form.loan_product_id),
+  )
+
+  const minDuration = selectedProduct?.min_duration || 1
+  const maxDuration = selectedProduct?.max_duration || 24
+  const minAmount = selectedProduct?.min_amount || 1000
+  const maxAmount = selectedProduct?.max_amount || 0
+
   function handleChange(e) {
     const { name, value } = e.target
     const next = { ...form }
@@ -55,9 +107,18 @@ function Apply() {
     } else if (name === 'amount') {
       next.amount = numericOnly(value).slice(0, 12)
     } else if (name === 'first' || name === 'last') {
-      // Names are letters only: drop digits and symbols as they are typed so a
-      // pasted phone number or ID cannot land in a name field.
       next[name] = stripInvalidNameChars(value)
+    } else if (name === 'loan_product_id') {
+      next.loan_product_id = value
+      const chosen = products.find((p) => String(p.id) === String(value))
+      next.loanType = chosen?.name || ''
+      // Reset repayment period if existing selection is outside new product's duration limits
+      if (chosen && next.monthly) {
+        const m = Number(next.monthly)
+        if (m < chosen.min_duration || (chosen.max_duration > 0 && m > chosen.max_duration)) {
+          next.monthly = ''
+        }
+      }
     } else {
       next[name] = value
     }
@@ -130,23 +191,31 @@ function Apply() {
       next.phone = t('apply.phoneInvalid')
     }
 
-    if (!form.amount.trim()) {
-      next.amount = t('apply.amountRequired')
-    } else if (Number(form.amount) < 1000) {
-      next.amount = t('apply.amountMin')
+    if (!form.loan_product_id && !form.loanType) {
+      next.loan_product_id = t('apply.loanTypeRequired')
     }
 
-    if (!form.loanType) next.loanType = t('apply.loanTypeRequired')
+    const amt = Number(form.amount)
+    if (!form.amount.trim()) {
+      next.amount = t('apply.amountRequired')
+    } else if (isNaN(amt) || amt < minAmount) {
+      next.amount = `Loan amount must be at least ${minAmount.toLocaleString()} RWF${selectedProduct ? ` for ${selectedProduct.name}` : ''}.`
+    } else if (maxAmount > 0 && amt > maxAmount) {
+      next.amount = `Loan amount cannot exceed ${maxAmount.toLocaleString()} RWF for ${selectedProduct.name}.`
+    }
 
     if (!form.date) next.date = t('apply.dateRequired')
     else if (!/^\d{4}-\d{2}-\d{2}$/.test(form.date) || form.date > today) {
       next.date = t('apply.dateInvalid')
     }
 
+    const dur = Number(form.monthly)
     if (!form.monthly) {
       next.monthly = t('apply.periodRequired')
-    } else if (Number(form.monthly) < 1 || Number(form.monthly) > 24) {
-      next.monthly = t('apply.periodMax')
+    } else if (isNaN(dur) || dur < minDuration) {
+      next.monthly = `Repayment period must be at least ${minDuration} month(s).`
+    } else if (maxDuration > 0 && dur > maxDuration) {
+      next.monthly = `Repayment period cannot exceed ${maxDuration} month(s).`
     }
 
     return next
@@ -235,6 +304,11 @@ function Apply() {
                 {serverError}
               </div>
             )}
+            {!loadingProducts && products.length === 0 && (
+              <div className="form-note form-note-warning" role="alert">
+                Loan products are currently being updated. Please contact our team via phone or the Contact page for immediate assistance.
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSubmit} noValidate>
@@ -321,26 +395,26 @@ function Apply() {
 
             <div className="form-grid">
               <div className="form-group">
-                <label htmlFor="loanType">{t('apply.loanType')}</label>
+                <label htmlFor="loan_product_id">{t('apply.loanType')}</label>
                 <select
-                  id="loanType"
-                  name="loanType"
-                  className={errorClass('loanType')}
-                  value={form.loanType}
+                  id="loan_product_id"
+                  name="loan_product_id"
+                  className={errorClass('loan_product_id')}
+                  value={form.loan_product_id}
                   onChange={handleChange}
                   required
+                  disabled={loadingProducts || products.length === 0}
                 >
-                  <option value="">{t('apply.loanTypePlaceholder')}</option>
-                  <option value="personal">{t('apply.loanTypePersonal')}</option>
-                  <option value="sme">{t('apply.loanTypeSme')}</option>
-                  <option value="salary">{t('apply.loanTypeSalary')}</option>
-                  <option value="agricultural">{t('apply.loanTypeAgricultural')}</option>
-                  <option value="asset">{t('apply.loanTypeAsset')}</option>
-                  <option value="working-capital">{t('apply.loanTypeWorkingCapital')}</option>
-                  <option value="school-fees">{t('apply.loanTypeSchoolFees')}</option>
-                  <option value="emergency">{t('apply.loanTypeEmergency')}</option>
+                  <option value="">
+                    {loadingProducts ? 'Loading loan products…' : t('apply.loanTypePlaceholder')}
+                  </option>
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({formatCurrency(p.min_amount)} – {p.max_amount > 0 ? formatCurrency(p.max_amount) : 'Unlimited'})
+                    </option>
+                  ))}
                 </select>
-                {errors.loanType && <small className="field-error">{errors.loanType}</small>}
+                {errors.loan_product_id && <small className="field-error">{errors.loan_product_id}</small>}
               </div>
               <div className="form-group">
                 <label htmlFor="amount">{t('apply.amountLabel')}</label>
@@ -352,12 +426,48 @@ function Apply() {
                   className={errorClass('amount')}
                   value={form.amount}
                   onChange={handleChange}
-                  placeholder={t('apply.amountPlaceholder')}
+                  placeholder={
+                    selectedProduct
+                      ? `${selectedProduct.min_amount.toLocaleString()} – ${selectedProduct.max_amount > 0 ? selectedProduct.max_amount.toLocaleString() : '...'} RWF`
+                      : t('apply.amountPlaceholder')
+                  }
                   required
                 />
                 {errors.amount && <small className="field-error">{errors.amount}</small>}
               </div>
             </div>
+
+            {selectedProduct && (
+              <div
+                style={{
+                  background: '#f8fafc',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: 8,
+                  padding: '12px 16px',
+                  marginBottom: 16,
+                  fontSize: 13,
+                  color: '#334155',
+                }}
+              >
+                <div style={{ fontWeight: 600, color: '#0f766e', marginBottom: 4 }}>
+                  🏷️ {selectedProduct.name}
+                  {selectedProduct.interest_rate > 0 && ` · ${selectedProduct.interest_rate}% interest (${selectedProduct.repayment_frequency})`}
+                </div>
+                <div>
+                  <strong>Allowed amount:</strong> {formatCurrency(selectedProduct.min_amount)} – {selectedProduct.max_amount > 0 ? formatCurrency(selectedProduct.max_amount) : 'Unlimited'}
+                  {' · '}
+                  <strong>Period:</strong> {selectedProduct.min_duration}–{selectedProduct.max_duration} months
+                </div>
+                {selectedProduct.description && (
+                  <div style={{ marginTop: 4, color: '#64748b' }}>{selectedProduct.description}</div>
+                )}
+                {selectedProduct.required_documents && (
+                  <div style={{ marginTop: 4, color: '#475569' }}>
+                    <strong>Required documents:</strong> {selectedProduct.required_documents}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="form-group">
               <label htmlFor="date">{t('apply.dateLabel')}</label>
@@ -423,7 +533,10 @@ function Apply() {
                 required
               >
                 <option value="">{t('apply.periodPlaceholder')}</option>
-                {Array.from({ length: 24 }, (_, i) => i + 1).map((m) => (
+                {Array.from(
+                  { length: Math.max(1, maxDuration - minDuration + 1) },
+                  (_, i) => minDuration + i,
+                ).map((m) => (
                   <option key={m} value={m}>
                     {m > 1
                       ? t('apply.monthsMany', { count: m })
@@ -431,7 +544,11 @@ function Apply() {
                   </option>
                 ))}
               </select>
-              <small className="field-hint">{t('apply.periodHint')}</small>
+              <small className="field-hint">
+                {selectedProduct
+                  ? `Allowed duration: ${minDuration} to ${maxDuration} months for ${selectedProduct.name}.`
+                  : t('apply.periodHint')}
+              </small>
               {errors.monthly && <small className="field-error">{errors.monthly}</small>}
             </div>
 
@@ -446,7 +563,11 @@ function Apply() {
               />
             </div>
 
-            <button type="submit" className="btn btn-primary" disabled={sending}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={sending || (products.length === 0 && !loadingProducts)}
+            >
               {sending ? t('apply.submitting') : t('apply.submit')}
             </button>
           </form>

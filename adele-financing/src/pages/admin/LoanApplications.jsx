@@ -443,6 +443,11 @@ function LoanApplications() {
                       change('requested_amount', e.target.value.replace(/[^\d]/g, ''))
                     }
                   />
+                  {products.find((p) => String(p.id) === String(form.loan_product_id)) && (
+                    <small style={{ color: 'var(--text-muted)', fontSize: '0.8rem', display: 'block', marginTop: '4px' }}>
+                      Allowed: {Number(products.find((p) => String(p.id) === String(form.loan_product_id)).min_amount || 0).toLocaleString()} – {Number(products.find((p) => String(p.id) === String(form.loan_product_id)).max_amount || 0).toLocaleString()} RWF
+                    </small>
+                  )}
                 </div>
                 <div className="admin-form-group">
                   <label>{t('loanapplications.periodMonths')}</label>
@@ -454,6 +459,11 @@ function LoanApplications() {
                       change('duration', e.target.value.replace(/[^\d]/g, ''))
                     }
                   />
+                  {products.find((p) => String(p.id) === String(form.loan_product_id)) && (
+                    <small style={{ color: 'var(--text-muted)', fontSize: '0.8rem', display: 'block', marginTop: '4px' }}>
+                      Duration: {products.find((p) => String(p.id) === String(form.loan_product_id)).min_duration || 1} – {products.find((p) => String(p.id) === String(form.loan_product_id)).max_duration || 6} months ({products.find((p) => String(p.id) === String(form.loan_product_id)).interest_rate || 0}% interest)
+                    </small>
+                  )}
                 </div>
                 <div className="admin-form-group" style={{ gridColumn: '1 / -1' }}>
                   <label>{t('loanapplications.purpose')}</label>

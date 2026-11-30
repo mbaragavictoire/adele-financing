@@ -104,6 +104,9 @@ router.post('/', requireAuth, requireRole('super_admin', 'loan_officer', 'manage
 
     const product = await queryOne('SELECT * FROM loan_products WHERE id = ?', [loan_product_id])
     if (!product) return res.status(400).json({ error: 'Loan product not found.' })
+    if (product.status !== 'active') {
+      return res.status(400).json({ error: 'Selected loan product is currently inactive.' })
+    }
 
     const amount = Number(requested_amount)
     const durationValue = Number(duration)
@@ -113,10 +116,16 @@ router.post('/', requireAuth, requireRole('super_admin', 'loan_officer', 'manage
     const minAmount = Number(product.min_amount) || 0
     const maxAmount = Number(product.max_amount) || 0
     if (amount < minAmount || (maxAmount > 0 && amount > maxAmount)) {
-      return res.status(400).json({ error: 'Requested amount is outside the product limits.' })
+      return res.status(400).json({
+        error: `Requested amount must be between ${minAmount.toLocaleString()} and ${maxAmount.toLocaleString()} RWF for ${product.name}.`,
+      })
     }
-    if (!Number.isInteger(durationValue) || durationValue < 1 || durationValue > Number(product.max_duration || 6)) {
-      return res.status(400).json({ error: 'Invalid loan duration.' })
+    const minDuration = Number(product.min_duration) || 1
+    const maxDuration = Number(product.max_duration) || 6
+    if (!Number.isInteger(durationValue) || durationValue < minDuration || durationValue > maxDuration) {
+      return res.status(400).json({
+        error: `Requested duration must be between ${minDuration} and ${maxDuration} months for ${product.name}.`,
+      })
     }
 
     const application_date = new Date().toISOString().slice(0, 10)

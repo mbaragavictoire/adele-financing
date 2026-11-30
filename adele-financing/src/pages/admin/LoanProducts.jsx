@@ -10,15 +10,18 @@ const emptyProduct = {
   min_amount: '',
   max_amount: '',
   interest_rate: '',
-  max_duration: '',
+  min_duration: '1',
+  max_duration: '12',
   repayment_frequency: 'Monthly',
   status: 'active',
+  eligibility: '',
+  required_documents: '',
 }
 
 function LoanProducts() {
   const { user } = useAuth()
   const { t } = useI18n()
-  const isAdmin = user?.role === 'super_admin'
+  const canManage = user?.role === 'super_admin' || user?.role === 'manager'
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -35,7 +38,7 @@ function LoanProducts() {
       if (search) params.search = search
       if (status) params.status = status
       const data = await apiGet('/loan-products', params)
-      setRows(data.loanProducts)
+      setRows(data.loanProducts || [])
     } catch (e) {
       setError(e.message)
     } finally {
@@ -44,8 +47,8 @@ function LoanProducts() {
   }, [search, status])
 
   useEffect(() => {
-    const t = setTimeout(load, 300)
-    return () => clearTimeout(t)
+    const timer = setTimeout(load, 300)
+    return () => clearTimeout(timer)
   }, [load])
 
   function openNew() {
@@ -59,12 +62,15 @@ function LoanProducts() {
       id: p.id,
       name: p.name,
       description: p.description || '',
-      min_amount: p.min_amount,
-      max_amount: p.max_amount,
-      interest_rate: p.interest_rate,
-      max_duration: p.max_duration,
-      repayment_frequency: p.repayment_frequency,
-      status: p.status,
+      min_amount: String(p.min_amount ?? ''),
+      max_amount: String(p.max_amount ?? ''),
+      interest_rate: String(p.interest_rate ?? ''),
+      min_duration: String(p.min_duration ?? '1'),
+      max_duration: String(p.max_duration ?? '12'),
+      repayment_frequency: p.repayment_frequency || 'Monthly',
+      status: p.status || 'active',
+      eligibility: p.eligibility || '',
+      required_documents: p.required_documents || '',
     })
     setEditing(true)
     setError('')
@@ -74,13 +80,31 @@ function LoanProducts() {
     setBusy(true)
     setError('')
     try {
+      const minAmount = Number(form.min_amount || 0)
+      const maxAmount = Number(form.max_amount || 0)
+      const minDur = Number(form.min_duration || 1)
+      const maxDur = Number(form.max_duration || 6)
+
+      if (!form.name.trim()) {
+        throw new Error(t('products.name') + ' is required.')
+      }
+      if (maxAmount > 0 && maxAmount < minAmount) {
+        throw new Error('Maximum amount cannot be less than minimum amount.')
+      }
+      if (maxDur < minDur) {
+        throw new Error('Maximum period cannot be less than minimum period.')
+      }
+
       const payload = {
         ...form,
-        min_amount: Number(form.min_amount || 0),
-        max_amount: Number(form.max_amount || 0),
+        name: form.name.trim(),
+        min_amount: minAmount,
+        max_amount: maxAmount,
         interest_rate: Number(form.interest_rate || 0),
-        max_duration: Number(form.max_duration || 0),
+        min_duration: minDur,
+        max_duration: maxDur,
       }
+
       if (form.id) {
         await api(`/loan-products/${form.id}`, { method: 'PUT', body: payload })
       } else {
@@ -97,9 +121,10 @@ function LoanProducts() {
 
   async function toggleStatus(p) {
     try {
-      await api(`/loan-products/${p.id}`, {
-        method: 'PUT',
-        body: { status: p.status === 'active' ? 'inactive' : 'active' },
+      const nextStatus = p.status === 'active' ? 'inactive' : 'active'
+      await api(`/loan-products/${p.id}/status`, {
+        method: 'PATCH',
+        body: { status: nextStatus },
       })
       await load()
     } catch (e) {
@@ -131,7 +156,7 @@ function LoanProducts() {
           <option value="inactive">{t('status.inactive')}</option>
         </select>
         <div className="spacer" />
-        {isAdmin && (
+        {canManage && (
           <button className="admin-btn admin-btn-primary" onClick={openNew}>
             {t('products.new')}
           </button>
@@ -154,10 +179,10 @@ function LoanProducts() {
                   <th>{t('products.minAmount')}</th>
                   <th>{t('products.maxAmount')}</th>
                   <th>{t('products.interestRate')}</th>
-                  <th>{t('products.maxPeriod')}</th>
+                  <th>{t('products.period')}</th>
                   <th>{t('products.frequency')}</th>
                   <th>{t('ui.status')}</th>
-                  {isAdmin && <th>{t('ui.actions')}</th>}
+                  {canManage && <th>{t('ui.actions')}</th>}
                 </tr>
               </thead>
               <tbody>
@@ -172,12 +197,16 @@ function LoanProducts() {
                       )}
                     </td>
                     <td>{formatCurrency(p.min_amount)}</td>
-                    <td>{formatCurrency(p.max_amount)}</td>
+                    <td>{p.max_amount > 0 ? formatCurrency(p.max_amount) : 'Unlimited'}</td>
                     <td>{p.interest_rate}%</td>
-                    <td>{t('products.monthsAbbr', { n: p.max_duration })}</td>
+                    <td>
+                      {p.min_duration && p.min_duration !== p.max_duration
+                        ? t('products.periodRange', { min: p.min_duration, max: p.max_duration })
+                        : t('products.monthsAbbr', { n: p.max_duration })}
+                    </td>
                     <td>{p.repayment_frequency}</td>
                     <td><StatusBadge status={p.status} /></td>
-                    {isAdmin && (
+                    {canManage && (
                       <td>
                         <button className="admin-btn-ghost" onClick={() => openEdit(p)}>
                           {t('products.edit')}
@@ -225,6 +254,8 @@ function LoanProducts() {
                     className="admin-input"
                     value={form.name}
                     onChange={(e) => change('name', e.target.value)}
+                    placeholder="e.g. Small Business Expansion Loan"
+                    required
                   />
                 </div>
                 <div className="admin-form-group" style={{ gridColumn: '1 / -1' }}>
@@ -234,6 +265,7 @@ function LoanProducts() {
                     rows="2"
                     value={form.description}
                     onChange={(e) => change('description', e.target.value)}
+                    placeholder="Describe the loan purpose and target applicants"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -243,6 +275,7 @@ function LoanProducts() {
                     inputMode="numeric"
                     value={form.min_amount}
                     onChange={(e) => change('min_amount', e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="e.g. 50000"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -252,6 +285,7 @@ function LoanProducts() {
                     inputMode="numeric"
                     value={form.max_amount}
                     onChange={(e) => change('max_amount', e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="e.g. 5000000 (0 for no limit)"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -261,15 +295,7 @@ function LoanProducts() {
                     inputMode="numeric"
                     value={form.interest_rate}
                     onChange={(e) => change('interest_rate', e.target.value.replace(/[^\d.]/g, ''))}
-                  />
-                </div>
-                <div className="admin-form-group">
-                  <label>{t('products.maxPeriodLabel')}</label>
-                  <input
-                    className="admin-input"
-                    inputMode="numeric"
-                    value={form.max_duration}
-                    onChange={(e) => change('max_duration', e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="e.g. 10.5"
                   />
                 </div>
                 <div className="admin-form-group">
@@ -283,6 +309,46 @@ function LoanProducts() {
                     <option value="Weekly">{t('products.freqWeekly')}</option>
                     <option value="Bi-Weekly">{t('products.freqBiWeekly')}</option>
                   </select>
+                </div>
+                <div className="admin-form-group">
+                  <label>{t('products.minPeriodLabel')}</label>
+                  <input
+                    className="admin-input"
+                    inputMode="numeric"
+                    value={form.min_duration}
+                    onChange={(e) => change('min_duration', e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="e.g. 1"
+                  />
+                </div>
+                <div className="admin-form-group">
+                  <label>{t('products.maxPeriodLabel')}</label>
+                  <input
+                    className="admin-input"
+                    inputMode="numeric"
+                    value={form.max_duration}
+                    onChange={(e) => change('max_duration', e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="e.g. 12"
+                  />
+                </div>
+                <div className="admin-form-group" style={{ gridColumn: '1 / -1' }}>
+                  <label>{t('products.eligibilityLabel')}</label>
+                  <textarea
+                    className="admin-textarea"
+                    rows="2"
+                    value={form.eligibility}
+                    onChange={(e) => change('eligibility', e.target.value)}
+                    placeholder="e.g. Salaried employees, registered business owners with 6+ months operations"
+                  />
+                </div>
+                <div className="admin-form-group" style={{ gridColumn: '1 / -1' }}>
+                  <label>{t('products.documentsLabel')}</label>
+                  <textarea
+                    className="admin-textarea"
+                    rows="2"
+                    value={form.required_documents}
+                    onChange={(e) => change('required_documents', e.target.value)}
+                    placeholder="e.g. National ID copy, 3 months bank statements, proof of income"
+                  />
                 </div>
                 <div className="admin-form-group">
                   <label>{t('ui.status')}</label>
@@ -304,7 +370,7 @@ function LoanProducts() {
               <button
                 className="admin-btn admin-btn-primary"
                 onClick={save}
-                disabled={busy || !form.name}
+                disabled={busy || !form.name.trim()}
               >
                 {busy ? t('products.saving') : t('products.save')}
               </button>

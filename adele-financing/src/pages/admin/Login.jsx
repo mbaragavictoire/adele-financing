@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../../admin/AuthContext.jsx'
 import { api } from '../../admin/api.js'
@@ -23,16 +23,9 @@ function AdminLogin() {
   // Password reset flow
   const [forgot, setForgot] = useState(false)
   const [resetEmail, setResetEmail] = useState('')
-  const [resetToken, setResetToken] = useState('')
+  const [resetToken, setResetToken] = useState(() => searchParams.get('reset_token') || '')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-
-  useEffect(() => {
-    const token = searchParams.get('reset_token')
-    if (token) {
-      setResetToken(token)
-    }
-  }, [searchParams])
 
   async function handleSubmit(e) {
     e.preventDefault()

@@ -1,14 +1,15 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import moneyBg from '../assets/money-bg.jpg'
 import { useI18n } from '../i18n/index.jsx'
+import { apiUrl } from '../admin/api.js'
 import '../pages.css'
 
-// Each text field below holds a message key that is resolved with `t()` at
-// render time; the translated strings live in
-// src/i18n/messages/public-loanproducts.js.
-const products = [
+// Preset configurations for known products providing icons and i18n message keys.
+const PRESET_PRODUCTS = [
   {
+    key: 'personal',
+    matches: ['personal loan', 'personal loans', 'personal'],
     name: 'loanProducts.personal.name',
     icon: '👤',
     purpose: 'loanProducts.personal.purpose',
@@ -29,6 +30,8 @@ const products = [
     apply: 'loanProducts.personal.apply',
   },
   {
+    key: 'sme',
+    matches: ['business loan', 'business loans', 'sme', 'sme loan', 'sme & business loans'],
     name: 'loanProducts.sme.name',
     icon: '🏢',
     purpose: 'loanProducts.sme.purpose',
@@ -50,6 +53,8 @@ const products = [
     apply: 'loanProducts.sme.apply',
   },
   {
+    key: 'salary',
+    matches: ['salary loan', 'salary loans', 'salary'],
     name: 'loanProducts.salary.name',
     icon: '💼',
     purpose: 'loanProducts.salary.purpose',
@@ -70,6 +75,8 @@ const products = [
     apply: 'loanProducts.salary.apply',
   },
   {
+    key: 'agriculture',
+    matches: ['agricultural loan', 'agricultural loans', 'agriculture loan', 'agriculture'],
     name: 'loanProducts.agriculture.name',
     icon: '🌾',
     purpose: 'loanProducts.agriculture.purpose',
@@ -91,6 +98,8 @@ const products = [
     apply: 'loanProducts.agriculture.apply',
   },
   {
+    key: 'asset',
+    matches: ['asset financing', 'asset financing loan', 'asset loan', 'asset'],
     name: 'loanProducts.asset.name',
     icon: '🚗',
     purpose: 'loanProducts.asset.purpose',
@@ -112,6 +121,8 @@ const products = [
     apply: 'loanProducts.asset.apply',
   },
   {
+    key: 'workingCapital',
+    matches: ['working capital loan', 'working capital loans', 'working capital'],
     name: 'loanProducts.workingCapital.name',
     icon: '💵',
     purpose: 'loanProducts.workingCapital.purpose',
@@ -131,6 +142,30 @@ const products = [
     ],
     apply: 'loanProducts.workingCapital.apply',
   },
+  {
+    key: 'schoolFees',
+    matches: ['school fees loan', 'school fees loans', 'education loan', 'school fees'],
+    name: 'School Fees Loan',
+    icon: '🎓',
+    purpose: 'Financing for education fees and school expenses.',
+    eligible: ['Parents and guardians with regular income', 'Salaried employees and business owners'],
+    amount: '30,000 – 3,000,000 RWF',
+    repayment: '1 – 6 months',
+    documents: ['National ID', 'School invoice or admission letter', 'Proof of income / Bank statements'],
+    apply: 'Submit your online application with school invoice and proof of income.',
+  },
+  {
+    key: 'emergency',
+    matches: ['emergency loan', 'emergency loans', 'quick loan', 'emergency'],
+    name: 'Emergency Loan',
+    icon: '⚡',
+    purpose: 'Fast financing for urgent unforeseen personal needs.',
+    eligible: ['Existing customers with good credit history', 'Salaried employees with verified income'],
+    amount: '20,000 – 1,000,000 RWF',
+    repayment: '1 – 3 months',
+    documents: ['National ID', 'Proof of income or employment', 'Mobile Money / Bank statements'],
+    apply: 'Apply online for rapid emergency review and verification.',
+  },
 ]
 
 const process = [
@@ -142,9 +177,91 @@ const process = [
   'loanProducts.process.step6',
 ]
 
+function findPreset(name = '') {
+  const norm = name.trim().toLowerCase()
+  return PRESET_PRODUCTS.find((p) => p.matches.some((m) => norm.includes(m) || m.includes(norm)))
+}
+
+function parseList(text) {
+  if (!text) return []
+  return text
+    .split(/[\r\n]+/)
+    .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean)
+}
+
 function LoanProducts() {
   const [open, setOpen] = useState(0)
+  const [dbProducts, setDbProducts] = useState([])
+  const [loading, setLoading] = useState(true)
   const { t } = useI18n()
+
+  useEffect(() => {
+    let cancelled = false
+    async function fetchProducts() {
+      try {
+        const res = await fetch(apiUrl('/loan-products/public'))
+        const data = await res.json().catch(() => ({}))
+        if (!cancelled && Array.isArray(data?.loanProducts) && data.loanProducts.length > 0) {
+          setDbProducts(data.loanProducts)
+        }
+      } catch {
+        // Fallback to presets if network fails
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    fetchProducts()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // If database products exist, use them as single source of truth.
+  // Otherwise fallback to preset products.
+  const displayProducts = dbProducts.length > 0
+    ? dbProducts.map((p) => {
+        const preset = findPreset(p.name)
+        const eligibleList = p.eligibility ? parseList(p.eligibility) : preset?.eligible || []
+        const docList = p.required_documents ? parseList(p.required_documents) : preset?.documents || []
+
+        return {
+          id: p.id,
+          name: p.name,
+          presetNameKey: preset?.name,
+          icon: preset?.icon || '💰',
+          description: p.description || (preset?.purpose ? t(preset.purpose) : ''),
+          min_amount: Number(p.min_amount) || 0,
+          max_amount: Number(p.max_amount) || 0,
+          min_duration: Number(p.min_duration) || 1,
+          max_duration: Number(p.max_duration) || 6,
+          interest_rate: Number(p.interest_rate) || 0,
+          repayment_frequency: p.repayment_frequency || 'Monthly',
+          eligibleList,
+          docList,
+          applyText: preset?.apply ? t(preset.apply) : t('loanProducts.personal.apply'),
+          presetAmountKey: preset?.amount,
+          presetRepaymentKey: preset?.repayment,
+        }
+      })
+    : PRESET_PRODUCTS.slice(0, 6).map((p) => ({
+        id: null,
+        name: p.name,
+        presetNameKey: p.name,
+        icon: p.icon,
+        description: t(p.purpose),
+        min_amount: 50000,
+        max_amount: 5000000,
+        min_duration: 1,
+        max_duration: 6,
+        interest_rate: 10,
+        repayment_frequency: 'Monthly',
+        eligibleList: p.eligible,
+        docList: p.documents,
+        applyText: t(p.apply),
+        presetAmountKey: p.amount,
+        presetRepaymentKey: p.repayment,
+      }))
 
   return (
     <div
@@ -165,65 +282,108 @@ function LoanProducts() {
 
       <section>
         <div className="container">
-          {products.map((p, i) => {
+          {loading && (
+            <div style={{ textAlign: 'center', padding: '32px 0', color: 'var(--text-muted)' }}>
+              <em>Loading available loan products...</em>
+            </div>
+          )}
+
+          {displayProducts.map((p, i) => {
             const isOpen = open === i
+            const title = p.presetNameKey && p.presetNameKey.startsWith('loanProducts.') ? t(p.presetNameKey) : p.name
+
             return (
-              <div className="product-card" key={p.name}>
+              <div className="product-card" key={p.id || p.name}>
                 <button
                   type="button"
                   className="product-header"
                   onClick={() => setOpen(isOpen ? -1 : i)}
+                  aria-expanded={isOpen}
                 >
                   <span className="product-icon">{p.icon}</span>
-                  <span className="product-title">{t(p.name)}</span>
+                  <span className="product-title">{title}</span>
                   <span className="product-chevron">
-                    {t('loanProducts.seeMore')}
+                    {isOpen ? 'Close' : t('loanProducts.seeMore')}
                   </span>
                 </button>
 
                 {isOpen && (
                   <div className="product-body">
-                    <div className="product-section">
-                      <h4>{t('loanProducts.purpose')}</h4>
-                      <p>{t(p.purpose)}</p>
-                    </div>
+                    {p.description && (
+                      <div className="product-section">
+                        <h4>{t('loanProducts.purpose')}</h4>
+                        <p>{p.description}</p>
+                      </div>
+                    )}
 
-                    <div className="product-section">
-                      <h4>{t('loanProducts.eligible')}</h4>
-                      <ul>
-                        {p.eligible.map((e) => (
-                          <li key={e}>{t(e)}</li>
-                        ))}
-                      </ul>
-                    </div>
+                    {p.eligibleList.length > 0 && (
+                      <div className="product-section">
+                        <h4>{t('loanProducts.eligible')}</h4>
+                        <ul>
+                          {p.eligibleList.map((e, idx) => (
+                            <li key={idx}>{typeof e === 'string' && e.startsWith('loanProducts.') ? t(e) : e}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                     <div className="product-section">
                       <h4>{t('loanProducts.amountLabel')}</h4>
-                      <p>{t(p.amount)}</p>
+                      <p>
+                        <strong>
+                          {p.min_amount.toLocaleString()} – {p.max_amount > 0 ? p.max_amount.toLocaleString() : '...'} RWF
+                        </strong>
+                        {p.presetAmountKey && (
+                          <span style={{ display: 'block', fontSize: '0.9em', color: 'var(--text-muted)', marginTop: '4px' }}>
+                            {t(p.presetAmountKey)}
+                          </span>
+                        )}
+                      </p>
                     </div>
 
                     <div className="product-section">
                       <h4>{t('loanProducts.repayment')}</h4>
-                      <p>{t(p.repayment)}</p>
+                      <p>
+                        <strong>
+                          {p.min_duration} – {p.max_duration} months ({p.repayment_frequency})
+                        </strong>
+                        {p.interest_rate > 0 && (
+                          <span style={{ marginLeft: '12px', color: 'var(--navy)', fontWeight: 600 }}>
+                            • Interest: {p.interest_rate}%
+                          </span>
+                        )}
+                        {p.presetRepaymentKey && (
+                          <span style={{ display: 'block', fontSize: '0.9em', color: 'var(--text-muted)', marginTop: '4px' }}>
+                            {t(p.presetRepaymentKey)}
+                          </span>
+                        )}
+                      </p>
                     </div>
 
-                    <div className="product-section">
-                      <h4>{t('loanProducts.documents')}</h4>
-                      <ul>
-                        {p.documents.map((d) => (
-                          <li key={d}>{t(d)}</li>
-                        ))}
-                      </ul>
-                    </div>
+                    {p.docList.length > 0 && (
+                      <div className="product-section">
+                        <h4>{t('loanProducts.documents')}</h4>
+                        <ul>
+                          {p.docList.map((d, idx) => (
+                            <li key={idx}>{typeof d === 'string' && d.startsWith('loanProducts.') ? t(d) : d}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                     <div className="product-section">
                       <h4>{t('loanProducts.howToApply')}</h4>
-                      <p>{t(p.apply)}</p>
+                      <p>{p.applyText}</p>
                     </div>
 
-                    <Link to="/apply" className="btn btn-primary product-cta">
-                      {t('loanProducts.applyCta')}
-                    </Link>
+                    <div style={{ marginTop: '24px' }}>
+                      <Link
+                        to={p.id ? `/apply?product=${p.id}` : '/apply'}
+                        className="btn btn-primary product-cta"
+                      >
+                        {t('loanProducts.applyCta')}
+                      </Link>
+                    </div>
                   </div>
                 )}
               </div>
