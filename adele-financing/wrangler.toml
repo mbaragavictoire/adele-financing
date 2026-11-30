@@ -36,4 +36,6 @@ NODE_ENV = "production"
 DB_SCHEMA = "adele_private"
 FINANCIAL_OPERATIONS_ENABLED = "false"
 PUBLIC_APPLICATIONS_ENABLED = "true"
+EMAIL_FROM = "ADELE Financing <notifications@adelefinancing.com>"
+EMAIL_REPLY_TO = "adele1company@gmail.com"
 
