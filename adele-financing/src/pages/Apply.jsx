@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import '../pages.css'
 import { PhoneInput } from '../admin/ui.jsx'
 import { isValidRwPhone, rwPhoneFull } from '../admin/phone.js'
@@ -6,7 +6,18 @@ import { isValidName, stripInvalidNameChars } from '../admin/name.js'
 import { apiUrl } from '../admin/api.js'
 import { useI18n } from '../i18n/index.jsx'
 
-const initialForm = {
+const MAX_FILES = 5
+const MAX_FILE_BYTES = 10 * 1024 * 1024
+const MAX_TOTAL_BYTES = 25 * 1024 * 1024
+
+function makeSubmissionToken() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `sub_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`
+}
+
+const getInitialForm = () => ({
   first: '',
   last: '',
   email: '',
@@ -16,18 +27,23 @@ const initialForm = {
   date: new Date().toISOString().slice(0, 10),
   monthly: '',
   message: '',
-}
+  website: '',
+})
 
 function Apply() {
   const { t } = useI18n()
-  const [form, setForm] = useState(initialForm)
+  const [form, setForm] = useState(getInitialForm)
   const [files, setFiles] = useState([])
+  const [fileError, setFileError] = useState('')
   const [submitted, setSubmitted] = useState(false)
   const [reference, setReference] = useState('')
   const [sending, setSending] = useState(false)
   const [serverError, setServerError] = useState('')
   const [errors, setErrors] = useState({})
+  const [submissionToken, setSubmissionToken] = useState(makeSubmissionToken)
+  const statusRef = useRef(null)
 
+  const today = new Date().toISOString().slice(0, 10)
   const numericOnly = (value) => value.replace(/[^\d]/g, '')
 
   function handleChange(e) {
@@ -50,18 +66,42 @@ function Apply() {
     setErrors((prev) => ({
       ...prev,
       [name]: '',
-      submitted: false,
     }))
+    if (submitted) setSubmitted(false)
   }
 
   function handleFiles(e) {
-    const selected = Array.from(e.target.files).filter(
-      (f) =>
-        f.type === 'application/pdf' ||
-        f.name.toLowerCase().endsWith('.pdf'),
-    )
-    setFiles(selected)
+    const incoming = Array.from(e.target.files || [])
     e.target.value = ''
+    setFileError('')
+
+    const valid = []
+    for (const f of incoming) {
+      const isPdf = f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      if (!isPdf) {
+        setFileError('Only PDF documents (.pdf) are allowed.')
+        continue
+      }
+      if (f.size <= 0 || f.size > MAX_FILE_BYTES) {
+        setFileError('Each PDF document must be 10 MB or smaller.')
+        continue
+      }
+      valid.push(f)
+    }
+
+    setFiles((prev) => {
+      const combined = [...prev, ...valid]
+      if (combined.length > MAX_FILES) {
+        setFileError(`A maximum of ${MAX_FILES} PDF documents is allowed.`)
+        return combined.slice(0, MAX_FILES)
+      }
+      const totalSize = combined.reduce((sum, item) => sum + item.size, 0)
+      if (totalSize > MAX_TOTAL_BYTES) {
+        setFileError('Total size of all PDF documents cannot exceed 25 MB.')
+        return prev
+      }
+      return combined
+    })
   }
 
   function validate() {
@@ -99,7 +139,7 @@ function Apply() {
     if (!form.loanType) next.loanType = t('apply.loanTypeRequired')
 
     if (!form.date) next.date = t('apply.dateRequired')
-    else if (!/^\d{4}-\d{2}-\d{2}$/.test(form.date)) {
+    else if (!/^\d{4}-\d{2}-\d{2}$/.test(form.date) || form.date > today) {
       next.date = t('apply.dateInvalid')
     }
 
@@ -114,10 +154,10 @@ function Apply() {
 
   async function handleSubmit(e) {
     e.preventDefault()
+    if (sending) return
 
     const next = validate()
     setErrors(next)
-
     if (Object.keys(next).length > 0) return
 
     setSending(true)
@@ -127,6 +167,7 @@ function Apply() {
       for (const [key, value] of Object.entries(form)) {
         body.append(key, value)
       }
+      body.append('submissionToken', submissionToken)
       files.forEach((f) => body.append('documents', f))
 
       const res = await fetch(apiUrl('/apply'), {
@@ -139,8 +180,11 @@ function Apply() {
       }
       setReference(data.application_id)
       setSubmitted(true)
-      setForm(initialForm)
+      setForm(getInitialForm())
       setFiles([])
+      setFileError('')
+      setSubmissionToken(makeSubmissionToken())
+      statusRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     } catch (err) {
       setServerError(err.message)
     } finally {
@@ -148,8 +192,7 @@ function Apply() {
     }
   }
 
-  const errorClass = (name) =>
-    errors[name] ? ' has-error' : ''
+  const errorClass = (name) => (errors[name] ? ' has-error' : '')
 
   return (
     <>
@@ -177,22 +220,38 @@ function Apply() {
             </div>
           </div>
 
-          {submitted && (
-            <div className="form-note form-note-success">
-              <h3>{t('apply.successTitle')}</h3>
-              <p>
-                {t('apply.referenceLabel')} <strong>{reference}</strong>
-              </p>
-              <p>{t('apply.successText')}</p>
-            </div>
-          )}
-          {serverError && (
-            <div className="form-note" style={{ background: '#fef2f2', color: '#991b1b' }}>
-              {serverError}
-            </div>
-          )}
+          <div ref={statusRef}>
+            {submitted && (
+              <div className="form-note form-note-success" role="status" aria-live="polite">
+                <h3>{t('apply.successTitle')}</h3>
+                <p>
+                  {t('apply.referenceLabel')} <strong>{reference}</strong>
+                </p>
+                <p>{t('apply.successText')}</p>
+              </div>
+            )}
+            {serverError && (
+              <div className="form-note" style={{ background: '#fef2f2', color: '#991b1b' }} role="alert">
+                {serverError}
+              </div>
+            )}
+          </div>
 
           <form onSubmit={handleSubmit} noValidate>
+            {/* Anti-spam honeypot field — hidden from human visitors */}
+            <div style={{ position: 'absolute', left: '-9999px', opacity: 0, pointerEvents: 'none' }} aria-hidden="true">
+              <label htmlFor="website">Website</label>
+              <input
+                id="website"
+                name="website"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={form.website}
+                onChange={handleChange}
+              />
+            </div>
+
             <div className="form-group">
               <h2 style={{ marginTop: 0 }}>{t('apply.formTitle')}</h2>
               <p style={{ marginBottom: 8 }}>{t('apply.formIntro')}</p>
@@ -248,7 +307,10 @@ function Apply() {
                   name="phone"
                   className={errorClass('phone')}
                   value={form.phone}
-                  onChange={(v) => setForm((f) => ({ ...f, phone: v }))}
+                  onChange={(v) => {
+                    setForm((f) => ({ ...f, phone: v }))
+                    setErrors((prev) => ({ ...prev, phone: '' }))
+                  }}
                   placeholder="78XXXXXXX"
                   required
                 />
@@ -277,7 +339,6 @@ function Apply() {
                   <option value="working-capital">{t('apply.loanTypeWorkingCapital')}</option>
                   <option value="school-fees">{t('apply.loanTypeSchoolFees')}</option>
                   <option value="emergency">{t('apply.loanTypeEmergency')}</option>
-                  <option value="Others">{t('apply.loanTypeOther')}</option>
                 </select>
                 {errors.loanType && <small className="field-error">{errors.loanType}</small>}
               </div>
@@ -288,7 +349,6 @@ function Apply() {
                   name="amount"
                   type="text"
                   inputMode="numeric"
-                  min="1000"
                   className={errorClass('amount')}
                   value={form.amount}
                   onChange={handleChange}
@@ -305,6 +365,7 @@ function Apply() {
                 id="date"
                 name="date"
                 type="date"
+                max={today}
                 className={errorClass('date')}
                 value={form.date}
                 onChange={handleChange}
@@ -322,7 +383,7 @@ function Apply() {
                   id="documents"
                   name="documents"
                   type="file"
-                  accept=".pdf"
+                  accept=".pdf,application/pdf"
                   multiple
                   onChange={handleFiles}
                 />
@@ -332,10 +393,11 @@ function Apply() {
                   <small>{t('apply.uploadHint')}</small>
                 </span>
               </label>
+              {fileError && <small className="field-error">{fileError}</small>}
               {files.length > 0 && (
                 <ul className="upload-list">
                   {files.map((f, i) => (
-                    <li key={i}>
+                    <li key={`${f.name}-${i}`}>
                       {f.name}{' '}
                       <em>({(f.size / 1024).toFixed(1)} KB)</em>
                       <button

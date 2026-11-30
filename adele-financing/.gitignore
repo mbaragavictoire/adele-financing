@@ -34,3 +34,6 @@ test-doc.pdf
 .env
 .env.*
 !.env.example
+
+.wrangler
+

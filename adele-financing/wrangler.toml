@@ -1,0 +1,39 @@
+name = "adele-financing-api"
+main = "worker/index.js"
+compatibility_date = "2026-10-21"
+compatibility_flags = [
+  "nodejs_compat",
+  "enable_nodejs_http_server_modules"
+]
+
+account_id = "ac331cde6d2143202bd5d996eb483486"
+
+# Narrowly scoped Worker routes:
+# ONLY intercepts /api/* and /health.
+# All other traffic (/, /admin/*, /assets/*) continues directly to Cloudflare Pages (adele-financing).
+routes = [
+  { pattern = "adelefinancing.com/api/*", zone_name = "adelefinancing.com" },
+  { pattern = "adelefinancing.com/health*", zone_name = "adelefinancing.com" },
+  { pattern = "www.adelefinancing.com/api/*", zone_name = "adelefinancing.com" },
+  { pattern = "www.adelefinancing.com/health*", zone_name = "adelefinancing.com" }
+]
+
+[[durable_objects.bindings]]
+name = "PASSWORD_CPU"
+class_name = "PasswordCpu"
+script_name = "adele-workers-preparation"
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "9cd33dc5a7ef42b58379d8cceabe24ca"
+
+[[r2_buckets]]
+binding = "APPLICATIONS_BUCKET"
+bucket_name = "adele-application-documents"
+
+[vars]
+NODE_ENV = "production"
+DB_SCHEMA = "adele_private"
+FINANCIAL_OPERATIONS_ENABLED = "false"
+PUBLIC_APPLICATIONS_ENABLED = "true"
+

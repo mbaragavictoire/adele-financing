@@ -62,8 +62,8 @@ router.get('/summary', requireAuth, async (req, res) => {
     const totalRepaid = Number((await queryOne('SELECT COALESCE(SUM(amount), 0) AS s FROM repayments')).s)
     const repayQuarter = await queryOne(
       `SELECT
-         COALESCE(SUM(r.amount * l.interest / l.total_payable), 0) AS interest_received,
-         COALESCE(SUM(r.amount * l.principal / l.total_payable), 0) AS capital_repaid
+         COALESCE(SUM(r.amount * l.interest / NULLIF(l.total_payable, 0)), 0) AS interest_received,
+         COALESCE(SUM(r.amount * l.principal / NULLIF(l.total_payable, 0)), 0) AS capital_repaid
        FROM repayments r
        JOIN loans l ON l.id = r.loan_id
        WHERE r.payment_date BETWEEN ? AND ?`,

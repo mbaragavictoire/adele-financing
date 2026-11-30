@@ -1,7 +1,9 @@
 import { Router } from 'express'
-import bcrypt from 'bcryptjs'
+import crypto from 'node:crypto'
 import { queryOne, run } from '../db.js'
 import { requireAuth } from '../auth.js'
+import { hashPassword, hashPasswordSync, verifyPassword } from '../crypto.js'
+import { sendPasswordResetEmail } from '../email.js'
 import {
   createSession,
   setSessionCookie,
@@ -21,8 +23,6 @@ import {
 
 const router = Router()
 
-// One generic message for every failure mode so the endpoint cannot be used to
-// discover which emails are registered or whether an account is suspended.
 const GENERIC_AUTH_ERROR = 'Invalid email or password.'
 
 function publicUser(row) {
@@ -41,9 +41,9 @@ async function findUserByIdentifier(identifier) {
   return queryOne('SELECT * FROM users WHERE email = ? OR phone = ?', [identifier, identifier])
 }
 
-// Both a wrong password and an unknown account cost the same bcrypt work, so
-// response timing does not reveal which emails are registered.
-const DUMMY_HASH = bcrypt.hashSync('adele-timing-equaliser', 12)
+// Static dummy PBKDF2 hash for constant-time comparison when user is not found.
+// Pre-computed to avoid executing crypto.randomBytes in global scope during Worker startup.
+const DUMMY_HASH = 'pbkdf2$sha256$100000$0123456789abcdef0123456789abcdef$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
 router.post('/login', loginRateLimit({ windowMinutes: 15, maxAttempts: 5 }), async (req, res) => {
   try {
@@ -58,8 +58,8 @@ router.post('/login', loginRateLimit({ windowMinutes: 15, maxAttempts: 5 }), asy
     const user = await findUserByIdentifier(identifier)
 
     const valid = user
-      ? await bcrypt.compare(String(password), user.password_hash)
-      : await bcrypt.compare(String(password), DUMMY_HASH)
+      ? await verifyPassword(String(password), user.password_hash)
+      : await verifyPassword(String(password), DUMMY_HASH)
 
     if (!user || !valid || user.status !== 'active') {
       await recordLoginAttempt(identifier, ip, false)
@@ -75,9 +75,6 @@ router.post('/login', loginRateLimit({ windowMinutes: 15, maxAttempts: 5 }), asy
     await recordLoginAttempt(identifier, ip, true)
     await clearLoginFailures(identifier, ip)
 
-    // A fresh identifier is minted for every successful sign-in and sent only
-    // as an HttpOnly cookie. Nothing about the user, the role or the password
-    // travels to the browser, so there is nothing in the client to tamper with.
     const session = await createSession({ userId: user.id, req })
     setSessionCookie(res, session.rawIdentifier)
 
@@ -89,8 +86,6 @@ router.post('/login', loginRateLimit({ windowMinutes: 15, maxAttempts: 5 }), asy
       relatedRecord: `user:${user.id}`,
     })
 
-    // Note the absence of a token in this payload: the browser's only credential
-    // is the cookie the server just set.
     res.json({
       user: publicUser(user),
       session: {
@@ -100,6 +95,12 @@ router.post('/login', loginRateLimit({ windowMinutes: 15, maxAttempts: 5 }), asy
       },
     })
   } catch (e) {
+    if (e.code === 'PASSWORD_CPU_UNAVAILABLE' || e.code === 'PASSWORD_CPU_RPC_ERROR') {
+      return res.status(503).json({
+        error: 'Authentication security service is temporarily unavailable. Please try again shortly.',
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+      })
+    }
     console.error(e)
     res.status(500).json({ error: 'An unexpected error occurred.' })
   }
@@ -109,8 +110,6 @@ router.get('/me', requireAuth, async (req, res) => {
   try {
     const row = await queryOne('SELECT * FROM users WHERE id = ?', [req.user.id])
     if (!row) return res.status(401).json({ error: 'Account not found.' })
-    // The session's own limits are returned so the UI can tell the user when
-    // they will be asked to sign in again.
     res.json({
       user: publicUser(row),
       session: {
@@ -122,15 +121,17 @@ router.get('/me', requireAuth, async (req, res) => {
       },
     })
   } catch (e) {
+    if (e.code === 'PASSWORD_CPU_UNAVAILABLE' || e.code === 'PASSWORD_CPU_RPC_ERROR') {
+      return res.status(503).json({
+        error: 'Authentication security service is temporarily unavailable. Please try again shortly.',
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+      })
+    }
     console.error(e)
     res.status(500).json({ error: 'An unexpected error occurred.' })
   }
 })
 
-/**
- * Ends the current session. The row is closed server-side, so the cookie that
- * was captured beforehand is dead too, and the cookie itself is cleared.
- */
 router.post('/logout', requireAuth, async (req, res) => {
   try {
     const rawIdentifier = readSessionCookie(req)
@@ -148,18 +149,11 @@ router.post('/logout', requireAuth, async (req, res) => {
     res.json({ message: 'Logged out.' })
   } catch (e) {
     console.error(e)
-    // The cookie is cleared regardless, so the browser stops presenting it.
     clearSessionCookie(res)
     res.status(500).json({ error: 'An unexpected error occurred.' })
   }
 })
 
-/**
- * Changing a password ends every session on the account, including this one.
- * That is the safe reading of "require fresh authentication": keeping the
- * current session alive would leave a stolen session usable after the owner
- * reacted to the compromise by changing their password.
- */
 router.post('/change-password', requireAuth, async (req, res) => {
   try {
     const current_password = String(req.body?.current_password || '')
@@ -173,7 +167,7 @@ router.post('/change-password', requireAuth, async (req, res) => {
     }
 
     const row = await queryOne('SELECT password_hash FROM users WHERE id = ?', [req.user.id])
-    const valid = await bcrypt.compare(current_password, row?.password_hash || DUMMY_HASH)
+    const valid = await verifyPassword(current_password, row?.password_hash || DUMMY_HASH)
     if (!row || !valid) {
       await writeAudit({
         userId: req.user.id,
@@ -184,10 +178,8 @@ router.post('/change-password', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'Current password is incorrect.' })
     }
 
-    await run('UPDATE users SET password_hash = ? WHERE id = ?', [
-      bcrypt.hashSync(new_password, 12),
-      req.user.id,
-    ])
+    const newHash = await hashPassword(new_password)
+    await run('UPDATE users SET password_hash = ? WHERE id = ?', [newHash, req.user.id])
 
     const closedSessions = await revokeUserSessions(req.user.id, {
       reason: 'Password changed',
@@ -207,6 +199,130 @@ router.post('/change-password', requireAuth, async (req, res) => {
       sessionsClosed: closedSessions,
     })
   } catch (e) {
+    if (e.code === 'PASSWORD_CPU_UNAVAILABLE' || e.code === 'PASSWORD_CPU_RPC_ERROR') {
+      return res.status(503).json({
+        error: 'Authentication security service is temporarily unavailable. Please try again shortly.',
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+      })
+    }
+    console.error(e)
+    res.status(500).json({ error: 'An unexpected error occurred.' })
+  }
+})
+
+/**
+ * Request password recovery email.
+ */
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase()
+    if (!email) {
+      return res.status(400).json({ error: 'Email address is required.' })
+    }
+
+    const user = await queryOne('SELECT * FROM users WHERE LOWER(email) = ?', [email])
+    if (user && user.status === 'active') {
+      const rawToken = crypto.randomBytes(32).toString('hex')
+      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000) // 1 hour
+
+      // Store one-way SHA-256 hash in DB to prevent exposure in auto_explain or query logs
+      try {
+        await run(
+          'UPDATE users SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?',
+          [tokenHash, expiresAt, user.id]
+        )
+
+        // Construct reset URL with raw token for email
+        const host = req.get('host') || 'adelefinancing.com'
+        const protocol = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : 'http'
+        const resetUrl = `${protocol}://${host}/admin/login?reset_token=${rawToken}`
+
+        await sendPasswordResetEmail({
+          toEmail: user.email,
+          userName: user.full_name,
+          resetUrl,
+          token: rawToken,
+        })
+      } catch (tokenErr) {
+        console.warn('Password recovery email not sent (reset_token column unavailable):', tokenErr.message)
+      }
+    }
+
+    // Always respond with identical message to prevent user enumeration
+    res.json({
+      message: 'If an active account exists for that email, recovery instructions have been sent.',
+    })
+  } catch (e) {
+    if (e.code === 'PASSWORD_CPU_UNAVAILABLE' || e.code === 'PASSWORD_CPU_RPC_ERROR') {
+      return res.status(503).json({
+        error: 'Authentication security service is temporarily unavailable. Please try again shortly.',
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+      })
+    }
+    console.error(e)
+    res.status(500).json({ error: 'An unexpected error occurred.' })
+  }
+})
+
+/**
+ * Perform password reset using token.
+ */
+router.post('/reset-password', async (req, res) => {
+  try {
+    const token = String(req.body?.token || '').trim()
+    const new_password = String(req.body?.new_password || '')
+
+    if (!token || !new_password) {
+      return res.status(400).json({ error: 'Reset token and new password are required.' })
+    }
+    if (new_password.length < 12) {
+      return res.status(400).json({ error: 'New password must be at least 12 characters.' })
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
+    // Look up by SHA-256 hash first; fallback to raw token to support any in-flight unhashed tokens
+    let user
+    try {
+      user = await queryOne(
+        'SELECT * FROM users WHERE (reset_token = ? OR reset_token = ?) AND reset_token_expires_at > CURRENT_TIMESTAMP',
+        [tokenHash, token]
+      )
+    } catch (tokenErr) {
+      console.warn('Reset token check failed:', tokenErr.message)
+      return res.status(400).json({ error: 'Invalid or expired password reset token.' })
+    }
+
+    if (!user) {
+      return res.status(400).json({ error: 'Invalid or expired password reset token.' })
+    }
+
+    const newHash = await hashPassword(new_password)
+    await run(
+      'UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expires_at = NULL WHERE id = ?',
+      [newHash, user.id]
+    )
+
+    const closed = await revokeUserSessions(user.id, {
+      reason: 'Password reset via email token',
+    })
+
+    await writeAudit({
+      userId: user.id,
+      userName: user.full_name,
+      action: 'PASSWORD_RESET_COMPLETED',
+      description: `User reset password via email recovery token; ${closed} session(s) closed`,
+      relatedRecord: `user:${user.id}`,
+    })
+
+    res.json({ message: 'Password has been reset successfully. You can now log in.' })
+  } catch (e) {
+    if (e.code === 'PASSWORD_CPU_UNAVAILABLE' || e.code === 'PASSWORD_CPU_RPC_ERROR') {
+      return res.status(503).json({
+        error: 'Authentication security service is temporarily unavailable. Please try again shortly.',
+        code: 'AUTH_SERVICE_UNAVAILABLE',
+      })
+    }
     console.error(e)
     res.status(500).json({ error: 'An unexpected error occurred.' })
   }

@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { queryAll, withTransaction } from '../db.js'
 import { requireAuth, requireRole, handleError } from '../auth.js'
 import { writeAudit, genId } from '../utils.js'
+import { requireFinancialOperationsEnabled } from '../financialGuard.js'
 
 const router = Router()
 
@@ -50,7 +51,7 @@ router.get('/', requireAuth, requireRole('super_admin', 'finance_officer'), asyn
   }
 })
 
-router.post('/', requireAuth, requireRole('super_admin', 'finance_officer'), async (req, res) => {
+router.post('/', requireAuth, requireRole('super_admin', 'finance_officer'), requireFinancialOperationsEnabled, async (req, res) => {
   try {
     const { loan_id, amount, payment_date, payment_method = 'Cash', reference_number } = req.body || {}
     if (!loan_id || amount === undefined || amount === null || !payment_date) {

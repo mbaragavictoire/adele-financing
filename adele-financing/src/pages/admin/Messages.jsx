@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { api, apiGet, formatDate } from '../../admin/api.js'
 import { Empty, Loading } from '../../admin/ui.jsx'
 import { useI18n } from '../../i18n/index.jsx'
@@ -7,19 +7,51 @@ const TABS = [
   { key: '', labelKey: 'messages.tabAll' },
   { key: 'new', labelKey: 'status.new' },
   { key: 'read', labelKey: 'status.read' },
+  { key: 'replied', labelKey: 'messages.tabReplied' },
   { key: 'archived', labelKey: 'messages.tabArchived' },
 ]
+
+function buildReplySubject(originalSubject) {
+  const s = String(originalSubject || '').trim()
+  if (!s) return 'Re: ADELE Financing Inquiry'
+  return /^re:/i.test(s) ? s : `Re: ${s}`
+}
+
+function deliveryStatusLabel(status, t) {
+  if (status === 'delivered') return t('messages.statusDelivered')
+  if (status === 'failed' || status === 'bounced') return t('messages.statusFailed')
+  return t('messages.statusAccepted')
+}
+
+function deliveryStatusClass(status) {
+  if (status === 'delivered') return 'reply-delivery-delivered'
+  if (status === 'failed' || status === 'bounced') return 'reply-delivery-failed'
+  return 'reply-delivery-accepted'
+}
 
 function Messages() {
   const { t } = useI18n()
   const [messages, setMessages] = useState([])
-  const [counts, setCounts] = useState({ total: 0, new: 0, read: 0, archived: 0 })
+  const [counts, setCounts] = useState({ total: 0, new: 0, read: 0, replied: 0, archived: 0 })
   const [tab, setTab] = useState('new')
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [successMsg, setSuccessMsg] = useState('')
   const [busyId, setBusyId] = useState(null)
   const [open, setOpen] = useState(null)
+
+  // Conversation reply history state
+  const [replies, setReplies] = useState([])
+  const [repliesLoading, setRepliesLoading] = useState(false)
+
+  // Email reply composer modal state
+  const [replyTarget, setReplyTarget] = useState(null)
+  const [replySubject, setReplySubject] = useState('')
+  const [replyError, setReplyError] = useState('')
+  const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
+  const editorRef = useRef(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -42,13 +74,29 @@ function Messages() {
     return () => clearTimeout(timer)
   }, [load])
 
+  const loadReplies = useCallback(async (messageId) => {
+    setRepliesLoading(true)
+    try {
+      const data = await apiGet(`/contact/${messageId}/replies`)
+      setReplies(data.replies || [])
+    } catch {
+      setReplies([])
+    } finally {
+      setRepliesLoading(false)
+    }
+  }, [])
+
   async function setStatus(msg, status) {
     setBusyId(msg.id)
     setError('')
     try {
       await api(`/contact/${msg.id}/status`, { method: 'PUT', body: { status } })
-      if (open?.id === msg.id && (status === 'archived' || status === 'new')) {
-        setOpen(null)
+      if (open?.id === msg.id) {
+        if (status === 'archived' || status === 'new') {
+          setOpen(null)
+        } else {
+          setOpen((prev) => (prev ? { ...prev, status } : null))
+        }
       }
       await load()
     } catch (e) {
@@ -60,12 +108,98 @@ function Messages() {
 
   const openMessage = (msg) => {
     setOpen(msg)
+    setSuccessMsg('')
+    loadReplies(msg.id)
     if (msg.status === 'new') {
       setStatus(msg, 'read')
     }
   }
 
+  const openReplyModal = (msg) => {
+    setReplyTarget(msg)
+    setReplySubject(buildReplySubject(msg.subject))
+    setReplyError('')
+    setSuccessMsg('')
+    setTimeout(() => {
+      if (editorRef.current) {
+        editorRef.current.innerHTML = ''
+        editorRef.current.focus()
+      }
+    }, 30)
+  }
+
+  const closeReplyModal = () => {
+    if (sending) return
+    setReplyTarget(null)
+    setReplyError('')
+  }
+
+  const applyFormat = (cmd) => {
+    if (!editorRef.current || sending) return
+    editorRef.current.focus()
+    document.execCommand(cmd, false, null)
+  }
+
+  const handleSendReply = async (e) => {
+    e.preventDefault()
+    if (sendingRef.current || !replyTarget) return
+
+    const subjectTrimmed = replySubject.trim()
+    if (!subjectTrimmed) {
+      setReplyError(t('messages.emptySubjectError'))
+      return
+    }
+
+    const html = editorRef.current ? editorRef.current.innerHTML : ''
+    const plain = editorRef.current ? editorRef.current.innerText.trim() : ''
+    if (!plain) {
+      setReplyError(t('messages.emptyReplyError'))
+      return
+    }
+
+    sendingRef.current = true
+    setSending(true)
+    setReplyError('')
+
+    try {
+      const res = await api(`/contact/${replyTarget.id}/reply`, {
+        method: 'POST',
+        body: {
+          subject: subjectTrimmed,
+          html,
+          text: plain,
+        },
+      })
+
+      setSuccessMsg(
+        `${t('messages.sendSuccess')}${res.provider_message_id ? ` (${res.provider_message_id.slice(0, 12)})` : ''}`,
+      )
+      setReplyTarget(null)
+
+      if (open?.id === replyTarget.id) {
+        setOpen((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: prev.status === 'new' ? 'read' : prev.status,
+                replied_at: new Date().toISOString(),
+                reply_count: (prev.reply_count || 0) + 1,
+              }
+            : null,
+        )
+        await loadReplies(replyTarget.id)
+      }
+      await load()
+    } catch (err) {
+      setReplyError(err.message || 'Failed to send email.')
+    } finally {
+      sendingRef.current = false
+      setSending(false)
+    }
+  }
+
   const countFor = (key) => (key === '' ? counts.total : counts[key] ?? 0)
+  const isReplied = (m) => Boolean(m?.replied_at || Number(m?.reply_count || 0) > 0)
 
   return (
     <>
@@ -91,24 +225,31 @@ function Messages() {
       </div>
 
       {error && <div className="admin-alert admin-alert-error">{error}</div>}
+      {successMsg && <div className="admin-alert admin-alert-success">{successMsg}</div>}
 
       {open && (
         <div className="admin-panel message-detail">
           <div className="message-detail-head">
             <div>
-              <h3 style={{ margin: 0 }}>{open.subject}</h3>
+              <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span>{open.subject}</span>
+                {isReplied(open) && (
+                  <span className="status-badge status-replied">{t('messages.replied')}</span>
+                )}
+              </h3>
               <div className="message-detail-meta">
                 <strong>{open.name}</strong> &lt;{open.email}&gt; ·{' '}
                 {formatDate(open.created_at)}
               </div>
             </div>
             <div className="admin-row-actions">
-              <a
-                className="admin-btn"
-                href={`mailto:${open.email}?subject=Re: ${encodeURIComponent(open.subject)}`}
+              <button
+                type="button"
+                className="admin-btn admin-btn-primary"
+                onClick={() => openReplyModal(open)}
               >
                 ✉️ {t('messages.reply')}
-              </a>
+              </button>
               {open.status !== 'new' && (
                 <button
                   type="button"
@@ -140,7 +281,48 @@ function Messages() {
               </button>
             </div>
           </div>
+
           <div className="message-detail-body">{open.message}</div>
+
+          <div className="reply-history-section">
+            <h4 className="reply-history-title">{t('messages.historyTitle')}</h4>
+            {repliesLoading ? (
+              <div className="text-muted" style={{ fontSize: 13 }}>
+                {t('messages.historyLoading')}
+              </div>
+            ) : replies.length === 0 ? (
+              <div className="text-muted" style={{ fontSize: 13 }}>
+                {t('messages.noReplies')}
+              </div>
+            ) : (
+              <div className="reply-history-list">
+                {replies.map((r) => (
+                  <div key={r.id} className="reply-history-item">
+                    <div className="reply-history-meta">
+                      <span>
+                        <strong>{r.staff_name || 'ADELE Staff'}</strong> → {r.recipient_email} ·{' '}
+                        {formatDate(r.sent_at)}
+                      </span>
+                      <span className={`reply-delivery-badge ${deliveryStatusClass(r.delivery_status)}`}>
+                        {deliveryStatusLabel(r.delivery_status, t)}
+                      </span>
+                    </div>
+                    <div className="reply-history-subject">{r.subject}</div>
+                    {r.reply_html ? (
+                      <div
+                        className="reply-history-body"
+                        dangerouslySetInnerHTML={{ __html: r.reply_html }}
+                      />
+                    ) : (
+                      <div className="reply-history-body" style={{ whiteSpace: 'pre-wrap' }}>
+                        {r.reply_content}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -172,9 +354,16 @@ function Messages() {
                     </td>
                     <td>{m.subject}</td>
                     <td>
-                      <span className={`status-badge status-${m.status}`}>
-                        {m.status}
-                      </span>
+                      <div className="admin-row-actions">
+                        <span className={`status-badge status-${m.status}`}>
+                          {m.status}
+                        </span>
+                        {isReplied(m) && (
+                          <span className="status-badge status-replied">
+                            {t('messages.replied')}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td>
                       <button
@@ -193,6 +382,151 @@ function Messages() {
           </div>
         )}
       </div>
+
+      {replyTarget && (
+        <div
+          className="admin-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reply-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeReplyModal()
+          }}
+        >
+          <div className="admin-modal admin-modal-lg">
+            <div className="admin-modal-head">
+              <h2 id="reply-modal-title">{t('messages.composeTitle')}</h2>
+              <button
+                type="button"
+                className="admin-modal-close"
+                aria-label={t('messages.close')}
+                disabled={sending}
+                onClick={closeReplyModal}
+              >
+                ×
+              </button>
+            </div>
+
+            <form onSubmit={handleSendReply}>
+              <div className="admin-modal-body">
+                {replyError && <div className="admin-alert admin-alert-error">{replyError}</div>}
+
+                <div className="admin-form-group">
+                  <label htmlFor="reply-to-field">{t('messages.to')}</label>
+                  <input
+                    id="reply-to-field"
+                    className="admin-input"
+                    type="text"
+                    readOnly
+                    value={`${replyTarget.name} <${replyTarget.email}>`}
+                  />
+                </div>
+
+                <div className="admin-form-group">
+                  <label htmlFor="reply-subject-field">{t('messages.replySubject')}</label>
+                  <input
+                    id="reply-subject-field"
+                    className="admin-input"
+                    type="text"
+                    maxLength={255}
+                    disabled={sending}
+                    value={replySubject}
+                    onChange={(e) => setReplySubject(e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div className="reply-original-quote">
+                  <div className="reply-original-quote-label">
+                    {t('messages.originalMessage')} — {replyTarget.name} ({formatDate(replyTarget.created_at)})
+                  </div>
+                  <div className="reply-original-quote-body">{replyTarget.message}</div>
+                </div>
+
+                <div className="admin-form-group" style={{ marginBottom: 0 }}>
+                  <label>{t('messages.yourReply')}</label>
+                  <div className="reply-editor-wrap">
+                    <div className="reply-editor-toolbar" role="toolbar" aria-label="Formatting">
+                      <button
+                        type="button"
+                        className="reply-editor-btn"
+                        title={t('messages.fmtBold')}
+                        disabled={sending}
+                        onClick={() => applyFormat('bold')}
+                      >
+                        <strong>B</strong>
+                      </button>
+                      <button
+                        type="button"
+                        className="reply-editor-btn"
+                        title={t('messages.fmtItalic')}
+                        disabled={sending}
+                        onClick={() => applyFormat('italic')}
+                      >
+                        <em>I</em>
+                      </button>
+                      <button
+                        type="button"
+                        className="reply-editor-btn"
+                        title={t('messages.fmtUnderline')}
+                        disabled={sending}
+                        onClick={() => applyFormat('underline')}
+                      >
+                        <u>U</u>
+                      </button>
+                      <button
+                        type="button"
+                        className="reply-editor-btn"
+                        title={t('messages.fmtBullets')}
+                        disabled={sending}
+                        onClick={() => applyFormat('insertUnorderedList')}
+                      >
+                        • List
+                      </button>
+                      <button
+                        type="button"
+                        className="reply-editor-btn"
+                        title={t('messages.fmtNumbers')}
+                        disabled={sending}
+                        onClick={() => applyFormat('insertOrderedList')}
+                      >
+                        1. List
+                      </button>
+                    </div>
+                    <div
+                      ref={editorRef}
+                      className="reply-editor-area"
+                      contentEditable={!sending}
+                      role="textbox"
+                      aria-multiline="true"
+                      data-placeholder={t('messages.replyPlaceholder')}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="admin-modal-foot">
+                <button
+                  type="button"
+                  className="admin-btn"
+                  disabled={sending}
+                  onClick={closeReplyModal}
+                >
+                  {t('messages.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  className="admin-btn admin-btn-primary"
+                  disabled={sending}
+                >
+                  {sending && <span className="reply-spinner" aria-hidden="true" />}
+                  {sending ? t('messages.sending') : t('messages.sendEmail')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </>
   )
 }

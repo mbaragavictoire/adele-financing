@@ -28,7 +28,7 @@ export function clientIp(req) {
 export async function recordLoginAttempt(identifier, ip, successful) {
   await run(
     'INSERT INTO login_attempts (identifier, ip, successful) VALUES (?, ?, ?)',
-    [String(identifier || '').slice(0, 255), String(ip || '').slice(0, 64), successful ? 1 : 0],
+    [String(identifier || '').slice(0, 255), String(ip || '').slice(0, 64), Boolean(successful)],
   )
 }
 
@@ -36,7 +36,7 @@ async function countFailures(identifier, ip, minutes) {
   const since = windowStart(minutes)
   const rows = await queryAll(
     `SELECT COUNT(*) AS c FROM login_attempts
-      WHERE successful = 0
+      WHERE successful = FALSE
         AND created_at > ?
         AND (identifier = ? OR ip = ?)`,
     [since, String(identifier || '').slice(0, 255), String(ip || '').slice(0, 64)],
@@ -81,7 +81,7 @@ export function loginRateLimit(options = {}) {
 }
 
 export async function clearLoginFailures(identifier, ip) {
-  await run('DELETE FROM login_attempts WHERE successful = 0 AND (identifier = ? OR ip = ?)', [
+  await run('DELETE FROM login_attempts WHERE successful = FALSE AND (identifier = ? OR ip = ?)', [
     String(identifier || '').slice(0, 255),
     String(ip || '').slice(0, 64),
   ])
@@ -107,7 +107,7 @@ export function maybePruneLoginAttempts() {
 export async function recentFailedLogins(limit = 20) {
   return queryAll(
     `SELECT identifier, ip, created_at FROM login_attempts
-      WHERE successful = 0 ORDER BY created_at DESC LIMIT ?`,
+      WHERE successful = FALSE ORDER BY created_at DESC LIMIT ?`,
     [limit],
   )
 }
@@ -117,8 +117,8 @@ export async function loginActivitySummary(hours = 24) {
   since.setHours(since.getHours() - hours)
   const row = await queryOne(
     `SELECT
-        SUM(CASE WHEN successful = 0 THEN 1 ELSE 0 END) AS failed,
-        SUM(CASE WHEN successful = 1 THEN 1 ELSE 0 END) AS succeeded
+        SUM(CASE WHEN successful = FALSE THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN successful = TRUE THEN 1 ELSE 0 END) AS succeeded
        FROM login_attempts WHERE created_at > ?`,
     [since],
   )

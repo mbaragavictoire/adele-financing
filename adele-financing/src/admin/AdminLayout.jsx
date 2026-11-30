@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { useAuth } from './AuthContext.jsx'
-import { navItemsFor, canAccess } from './api.js'
+import { navItemsFor, canAccess, apiGet } from './api.js'
 import { ROLE_LABELS, ROLE_LABEL_KEYS } from './api.js'
 import LanguageSelector from '../components/LanguageSelector'
 import { useI18n } from '../i18n/index.jsx'
@@ -23,8 +23,22 @@ function AdminLayout() {
   const roleLabel = useRoleLabel()
   const [open, setOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
+  const [pendingApps, setPendingApps] = useState(0)
 
   const items = navItemsFor(user?.role)
+
+  useEffect(() => {
+    if (!canAccess(user?.role, '/admin/loan-applications')) return
+    let active = true
+    apiGet('/loan-applications', { status: 'pending', limit: 1 })
+      .then((d) => {
+        if (active) setPendingApps(Number(d?.pending_count ?? d?.total ?? 0))
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [user?.role])
 
   async function handleLogout() {
     setLoggingOut(true)
@@ -64,6 +78,21 @@ function AdminLayout() {
             >
               <span className="nav-dot" />
               <span> {item.labelKey ? t(item.labelKey) : item.label}</span>
+              {item.to === '/admin/loan-applications' && pendingApps > 0 && (
+                <span
+                  style={{
+                    marginLeft: 'auto',
+                    background: '#f59e0b',
+                    color: '#0f172a',
+                    borderRadius: '999px',
+                    padding: '1px 7px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                  }}
+                >
+                  {pendingApps}
+                </span>
+              )}
             </NavLink>
           ))}
         </nav>

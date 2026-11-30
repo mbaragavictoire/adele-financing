@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { queryAll, queryOne, run } from '../db.js'
 import { requireAuth, requireRole, handleError } from '../auth.js'
 import { writeAudit, genId } from '../utils.js'
+import { requireFinancialOperationsEnabled } from '../financialGuard.js'
 import { parseQuarter, quarterFromQuery } from '../quarter.js'
 
 const router = Router()
@@ -454,7 +455,7 @@ router.get('/income', async (req, res) => {
   }
 })
 
-router.post('/income', async (req, res) => {
+router.post('/income', requireFinancialOperationsEnabled, async (req, res) => {
   try {
     const { description, amount, category = 'Other Income', income_date, payment_method = 'Cash' } =
       req.body || {}
@@ -483,7 +484,7 @@ router.post('/income', async (req, res) => {
         income_id = candidateId
         break
       } catch (error) {
-        if (error?.code !== 'ER_DUP_ENTRY' || attempt === 4) throw error
+        if (error?.code !== '23505' || attempt === 4) throw error
       }
     }
     if (!income_id) {
@@ -594,7 +595,7 @@ router.get('/expenses', async (req, res) => {
   }
 })
 
-router.post('/expenses', async (req, res) => {
+router.post('/expenses', requireFinancialOperationsEnabled, async (req, res) => {
   try {
     const { description, amount, category = 'Other Expense', expense_date, payment_method = 'Cash' } =
       req.body || {}
@@ -623,7 +624,7 @@ router.post('/expenses', async (req, res) => {
         expense_id = candidateId
         break
       } catch (error) {
-        if (error?.code !== 'ER_DUP_ENTRY' || attempt === 4) throw error
+        if (error?.code !== '23505' || attempt === 4) throw error
       }
     }
     if (!expense_id) {

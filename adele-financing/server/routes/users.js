@@ -1,9 +1,9 @@
 import { Router } from 'express'
-import bcrypt from 'bcryptjs'
 import { queryAll, queryOne, run } from '../db.js'
 import { requireAuth, requireRole, handleError } from '../auth.js'
 import { revokeUserSessions } from '../session.js'
 import { writeAudit, isValidRwPhone, rwPhoneFull } from '../utils.js'
+import { hashPassword } from '../crypto.js'
 
 const router = Router()
 
@@ -52,8 +52,8 @@ router.post('/', requireAuth, requireRole('super_admin'), async (req, res) => {
     if (!ROLES.includes(role)) {
       return res.status(400).json({ error: 'Invalid role.' })
     }
-    if (String(password).length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' })
+    if (String(password).length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters.' })
     }
     if (phone && phone.trim() !== '' && !isValidRwPhone(phone)) {
       return res.status(400).json({ error: 'Phone number must be a valid 9-digit number.' })
@@ -62,7 +62,7 @@ router.post('/', requireAuth, requireRole('super_admin'), async (req, res) => {
     const existing = await queryOne('SELECT * FROM users WHERE email = ?', [email])
     if (existing) return res.status(400).json({ error: 'A user with this email already exists.' })
 
-    const password_hash = bcrypt.hashSync(String(password), 10)
+    const password_hash = await hashPassword(String(password))
     const info = await run(
       `INSERT INTO users (full_name, email, phone, password_hash, role, status)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -123,12 +123,9 @@ router.put('/:id', requireAuth, requireRole('super_admin'), async (req, res) => 
           .status(400)
           .json({ error: 'Password must be at least 12 characters.' })
       }
-      const password_hash = bcrypt.hashSync(String(password), 12)
+      const password_hash = await hashPassword(String(password))
       await run('UPDATE users SET password_hash = ? WHERE id = ?', [password_hash, req.params.id])
 
-      // An administrator resetting a password must not leave whoever prompted
-      // the reset still signed in. Every session on that account is closed, so
-      // the holder has to authenticate with the new password.
       const closed = await revokeUserSessions(existing.id, {
         reason: 'Password reset by a Super Admin',
         revokedBy: req.user.id,
@@ -142,8 +139,6 @@ router.put('/:id', requireAuth, requireRole('super_admin'), async (req, res) => 
       })
     }
 
-    // Suspending or deactivating an account must also end it immediately, not at
-    // the end of the session's lifetime.
     if (existing.status !== updated.status || existing.role !== updated.role) {
       await revokeUserSessions(existing.id, {
         reason:

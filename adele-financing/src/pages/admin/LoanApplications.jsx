@@ -21,6 +21,10 @@ function LoanApplications() {
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
+  const [pendingCount, setPendingCount] = useState(0)
+  const limit = 25
   const [showCreate, setShowCreate] = useState(false)
   const [form, setForm] = useState(emptyApp)
   const [action, setAction] = useState(null)
@@ -38,17 +42,19 @@ function LoanApplications() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const params = {}
+      const params = { page, limit }
       if (search) params.search = search
       if (status) params.status = status
       const data = await apiGet('/loan-applications', params)
-      setRows(data.applications)
+      setRows(data.applications || [])
+      setTotal(Number(data.total ?? data.applications?.length ?? 0))
+      setPendingCount(Number(data.pending_count ?? 0))
     } catch (e) {
       setError(e.message)
     } finally {
       setLoading(false)
     }
-  }, [search, status])
+  }, [search, status, page])
 
   useEffect(() => {
     const t = setTimeout(load, 300)
@@ -216,13 +222,19 @@ function LoanApplications() {
           className="admin-input admin-input-sm"
           placeholder={t('loanapplications.searchPlaceholder')}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value)
+            setPage(1)
+          }}
         />
         <select
           className="admin-select"
           style={{ width: 150 }}
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          onChange={(e) => {
+            setStatus(e.target.value)
+            setPage(1)
+          }}
         >
           <option value="">{t('loanapplications.allStatuses')}</option>
           <option value="pending">{t('status.pending')}</option>
@@ -240,6 +252,25 @@ function LoanApplications() {
       </div>
 
       {error && <div className="admin-alert admin-alert-error">{error}</div>}
+      {pendingCount > 0 && (
+        <div className="admin-alert admin-alert-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span>
+            <strong>{pendingCount}</strong> new pending loan {pendingCount === 1 ? 'application' : 'applications'} awaiting review.
+          </span>
+          {status !== 'pending' && (
+            <button
+              type="button"
+              className="admin-btn admin-btn-sm"
+              onClick={() => {
+                setStatus('pending')
+                setPage(1)
+              }}
+            >
+              View Pending
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="admin-panel">
         {loading ? (
@@ -264,8 +295,22 @@ function LoanApplications() {
               <tbody>
                 {rows.map((a) => (
                   <tr key={a.id}>
-                    <td>{a.application_id}</td>
-                    <td>{a.customer_name}</td>
+                    <td>
+                      {a.application_id}
+                      {Number(a.document_count) > 0 && (
+                        <span title={`${a.document_count} PDF(s) attached`} style={{ marginLeft: 6, fontSize: 12 }}>
+                          📎{a.document_count}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <div>{a.customer_name}</div>
+                      {(a.customer_phone || a.customer_email) && (
+                        <small style={{ color: '#64748b', display: 'block' }}>
+                          {[a.customer_phone, a.customer_email].filter(Boolean).join(' · ')}
+                        </small>
+                      )}
+                    </td>
                     <td>{a.product_name}</td>
                     <td>{formatCurrency(a.requested_amount)}</td>
                     <td>{a.duration} mo</td>
@@ -297,6 +342,31 @@ function LoanApplications() {
                 ))}
               </tbody>
             </table>
+            {total > limit && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px', borderTop: '1px solid #e2e8f0' }}>
+                <span style={{ fontSize: 13, color: '#64748b' }}>
+                  Page {page} of {Math.max(1, Math.ceil(total / limit))} ({total} total)
+                </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-sm"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-sm"
+                    disabled={page >= Math.ceil(total / limit)}
+                    onClick={() => setPage((p) => p + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -313,6 +383,25 @@ function LoanApplications() {
             </div>
             <div className="admin-modal-body">
               {error && <div className="admin-alert admin-alert-error">{error}</div>}
+      {pendingCount > 0 && (
+        <div className="admin-alert admin-alert-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span>
+            <strong>{pendingCount}</strong> new pending loan {pendingCount === 1 ? 'application' : 'applications'} awaiting review.
+          </span>
+          {status !== 'pending' && (
+            <button
+              type="button"
+              className="admin-btn admin-btn-sm"
+              onClick={() => {
+                setStatus('pending')
+                setPage(1)
+              }}
+            >
+              View Pending
+            </button>
+          )}
+        </div>
+      )}
               <div className="admin-form-grid">
                 <div className="admin-form-group">
                   <label>{t('loanapplications.customer')}</label>
@@ -410,6 +499,25 @@ function LoanApplications() {
             </div>
             <div className="admin-modal-body">
               {error && <div className="admin-alert admin-alert-error">{error}</div>}
+      {pendingCount > 0 && (
+        <div className="admin-alert admin-alert-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span>
+            <strong>{pendingCount}</strong> new pending loan {pendingCount === 1 ? 'application' : 'applications'} awaiting review.
+          </span>
+          {status !== 'pending' && (
+            <button
+              type="button"
+              className="admin-btn admin-btn-sm"
+              onClick={() => {
+                setStatus('pending')
+                setPage(1)
+              }}
+            >
+              View Pending
+            </button>
+          )}
+        </div>
+      )}
               <div className="admin-detail" style={{ marginBottom: 18 }}>
                 <div>
                   <div className="label">{t('loanapplications.application')}</div>
@@ -427,6 +535,28 @@ function LoanApplications() {
                   <div className="label">{t('loanapplications.requested')}</div>
                   <div className="value">{formatCurrency(action.requested_amount)}</div>
                 </div>
+                {action.customer_phone && (
+                  <div>
+                    <div className="label">Phone</div>
+                    <div className="value">{action.customer_phone}</div>
+                  </div>
+                )}
+                {action.customer_email && (
+                  <div>
+                    <div className="label">Email</div>
+                    <div className="value">{action.customer_email}</div>
+                  </div>
+                )}
+                <div>
+                  <div className="label">{t('loanapplications.date')}</div>
+                  <div className="value">{formatDate(action.application_date)}</div>
+                </div>
+                {action.purpose && (
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <div className="label">{t('loanapplications.purpose')}</div>
+                    <div className="value" style={{ whiteSpace: 'pre-wrap' }}>{action.purpose}</div>
+                  </div>
+                )}
               </div>
 
               <div style={{ marginBottom: 18 }}>

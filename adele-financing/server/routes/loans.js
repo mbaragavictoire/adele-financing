@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { queryAll, queryOne, withTransaction } from '../db.js'
 import { requireAuth, requireRole, handleError } from '../auth.js'
 import { writeAudit, genId } from '../utils.js'
+import { requireFinancialOperationsEnabled } from '../financialGuard.js'
 
 const router = Router()
 
@@ -73,7 +74,7 @@ router.get('/:id', requireAuth, async (req, res) => {
 })
 
 // Disburse an approved loan
-router.post('/disburse', requireAuth, requireRole('super_admin', 'finance_officer', 'manager'), async (req, res) => {
+router.post('/disburse', requireAuth, requireRole('super_admin', 'finance_officer', 'manager'), requireFinancialOperationsEnabled, async (req, res) => {
   try {
     const { application_id, payment_method = 'Bank Transfer', reference_number, approved_amount, disbursement_date } = req.body || {}
     if (!application_id) throw httpError(400, 'Application id is required.')

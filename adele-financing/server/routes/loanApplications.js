@@ -14,7 +14,8 @@ const applicationWithJoins = `
     COALESCE(c.phone_number, la.applicant_phone, '') AS customer_phone,
     COALESCE(c.email, la.applicant_email, '') AS customer_email,
     COALESCE(c.gender, '') AS customer_gender,
-    lp.name AS product_name
+    lp.name AS product_name,
+    (SELECT COUNT(*) FROM application_documents ad WHERE ad.application_id = la.application_id) AS document_count
   FROM loan_applications la
   LEFT JOIN customers c ON c.id = la.customer_id
   JOIN loan_products lp ON lp.id = la.loan_product_id
@@ -29,7 +30,6 @@ function httpError(statusCode, message) {
 // All authenticated staff can view applications
 router.get('/', requireAuth, async (req, res) => {
   try {
-    let sql = applicationWithJoins
     const params = {}
     const where = []
     const q = req.query
@@ -48,11 +48,32 @@ router.get('/', requireAuth, async (req, res) => {
       )
       params.search = `%${q.search.trim()}%`
     }
-    if (where.length) sql += ` WHERE ${where.join(' AND ')}`
-    sql += ' ORDER BY la.created_at DESC LIMIT 500'
 
-    const rows = await queryAll(sql, params)
-    res.json({ applications: rows })
+    const whereClause = where.length ? ` WHERE ${where.join(' AND ')}` : ''
+    const page = Math.max(1, parseInt(q.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, parseInt(q.limit, 10) || 25))
+    const offset = (page - 1) * limit
+
+    const countRow = await queryOne(
+      `SELECT COUNT(*) AS total
+       FROM loan_applications la
+       LEFT JOIN customers c ON c.id = la.customer_id
+       JOIN loan_products lp ON lp.id = la.loan_product_id${whereClause}`,
+      params,
+    )
+    const pendingRow = await queryOne(
+      "SELECT COUNT(*) AS pending_count FROM loan_applications WHERE status = 'pending'",
+    )
+
+    const sql = `${applicationWithJoins}${whereClause} ORDER BY la.created_at DESC LIMIT @limit OFFSET @offset`
+    const rows = await queryAll(sql, { ...params, limit, offset })
+    res.json({
+      applications: rows,
+      total: Number(countRow?.total || 0),
+      page,
+      limit,
+      pending_count: Number(pendingRow?.pending_count || 0),
+    })
   } catch (e) {
     handleError(res, e)
   }
@@ -128,7 +149,7 @@ router.post('/', requireAuth, requireRole('super_admin', 'loan_officer', 'manage
         application_id = candidateId
         break
       } catch (error) {
-        if (error?.code !== 'ER_DUP_ENTRY' || attempt === 4) throw error
+        if (error?.code !== '23505' || attempt === 4) throw error
       }
     }
     if (!application_id) {

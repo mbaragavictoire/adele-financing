@@ -4,25 +4,51 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import crypto from 'node:crypto'
-import { queryAll, queryOne, run } from '../db.js'
+import { queryAll, queryOne, run, withTransaction } from '../db.js'
 import { requireAuth, requireRole, handleError } from '../auth.js'
 import { writeAudit, genId, isValidRwPhone, rwPhoneFull } from '../utils.js'
+import { getWorkerEnv } from '../financialGuard.js'
+import { clientIp } from '../rateLimit.js'
+import { sendApplicationConfirmationEmail, sendStaffNewApplicationEmail } from '../email.js'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+function getSafeDirname() {
+  if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url.startsWith('file:')) {
+    try {
+      return path.dirname(fileURLToPath(import.meta.url))
+    } catch {
+      // Fallback for runtimes without file:// import.meta.url
+    }
+  }
+  if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
+    return process.cwd()
+  }
+  return '/'
+}
+
+const __dirname = getSafeDirname()
 const UPLOAD_DIR = path.join(__dirname, '..', 'uploads', 'applications')
-fs.mkdirSync(UPLOAD_DIR, { recursive: true })
+const isWorkers = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
+if (!isWorkers && typeof fs.mkdirSync === 'function') {
+  try {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true })
+  } catch {
+    // Non-fatal in read-only or serverless runtimes
+  }
+}
 
 const router = Router()
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
-    filename: (req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase() || '.pdf'
-      cb(null, `${Date.now()}-${crypto.randomUUID()}${ext}`)
-    },
-  }),
-  limits: { fileSize: 10 * 1024 * 1024, files: 5 },
+  storage: isWorkers
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination: UPLOAD_DIR,
+        filename: (req, file, cb) => {
+          const ext = path.extname(file.originalname).toLowerCase() || '.pdf'
+          cb(null, `${Date.now()}-${crypto.randomUUID()}${ext}`)
+        },
+      }),
+  limits: { fileSize: 10 * 1024 * 1024, files: 5, fieldSize: 64 * 1024 },
   fileFilter: (req, file, cb) => {
     // Both conditions are required. The previous OR let a client send
     // Content-Type: text/html with a .pdf filename and have it accepted, then
@@ -34,33 +60,68 @@ const upload = multer({
 })
 
 /**
- * Confirms the bytes on disk really are a PDF. The declared MIME type and
- * filename are both client-controlled, so a .pdf holding HTML would otherwise
- * pass every earlier check.
+ * Confirms the bytes really are a PDF (checks %PDF- header and %%EOF marker).
+ * Works for both in-memory buffers (Cloudflare Workers) and disk files (Node.js).
  */
-async function assertRealPdf(filePath) {
-  let handle
+async function readUploadedBytes(file) {
+  if (file?.buffer && Buffer.isBuffer(file.buffer)) {
+    return file.buffer
+  }
+  if (file?.path) {
+    return fs.promises.readFile(file.path)
+  }
+  return null
+}
+
+async function assertRealPdf(file) {
   try {
-    handle = await fs.promises.open(filePath, 'r')
-    const buffer = Buffer.alloc(5)
-    const { bytesRead } = await handle.read(buffer, 0, 5, 0)
-    return bytesRead === 5 && buffer.toString('latin1') === '%PDF-'
+    const buf = await readUploadedBytes(file)
+    if (!buf || buf.length < 8) return false
+    if (buf.subarray(0, 5).toString('latin1') !== '%PDF-') return false
+    const tailStart = Math.max(0, buf.length - 2048)
+    const tail = buf.subarray(tailStart).toString('latin1')
+    return tail.includes('%%EOF')
   } catch {
     return false
-  } finally {
-    await handle?.close()
   }
+}
+
+function sanitizeFilename(name) {
+  const base = path.basename(String(name || 'document.pdf'))
+  // eslint-disable-next-line no-control-regex
+  const cleaned = base.replace(/[\u0000-\u001F\u007F<>:"/\\|?*]/g, '_').trim()
+  return (cleaned || 'document.pdf').slice(0, 255)
 }
 
 const LOAN_TYPE_TO_PRODUCT = {
   personal: 'Personal Loan',
   sme: 'Business Loan',
+  business: 'Business Loan',
   salary: 'Salary Loan',
   agricultural: 'Agricultural Loan',
   asset: 'Asset Financing',
   'working-capital': 'Working Capital Loan',
+  working_capital: 'Working Capital Loan',
   'school-fees': 'School Fees Loan',
+  school_fees: 'School Fees Loan',
   emergency: 'Emergency Loan',
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const RATE_MAX = 5
+const RATE_WINDOW_MS = 60 * 60 * 1000
+const recentSubmissionsByIp = new Map()
+
+function allowApplicationSubmission(ip) {
+  const now = Date.now()
+  const times = (recentSubmissionsByIp.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS)
+  if (times.length >= RATE_MAX) {
+    recentSubmissionsByIp.set(ip, times)
+    return false
+  }
+  times.push(now)
+  recentSubmissionsByIp.set(ip, times)
+  return true
 }
 const defaultDb = { queryAll, queryOne, run }
 let customerCreationQueue = Promise.resolve()
@@ -175,7 +236,7 @@ async function findOrCreateCustomerNow({
       if (!customer) throw new Error('Customer could not be read after creation.')
       return { customer, created: true }
     } catch (e) {
-      if (e?.code === 'ER_DUP_ENTRY') continue
+      if (e?.code === '23505') continue
       throw e
     }
   }
@@ -206,25 +267,90 @@ async function findProduct(loanType, amount) {
   )
 }
 
-async function saveDocuments(application_id, files) {
+const MAX_TOTAL_UPLOAD_BYTES = 25 * 1024 * 1024
+
+async function validateUploadedFiles(files) {
+  if (!files || files.length === 0) return
+  let totalBytes = 0
+  for (const f of files) {
+    totalBytes += Number(f.size || f.buffer?.length || 0)
+    if (totalBytes > MAX_TOTAL_UPLOAD_BYTES) {
+      for (const item of files) {
+        if (item.path) await fs.promises.unlink(item.path).catch(() => {})
+      }
+      const err = new Error('Total uploaded documents size cannot exceed 25 MB.')
+      err.statusCode = 400
+      throw err
+    }
+    const ok = await assertRealPdf(f)
+    if (!ok) {
+      // Remove any invalid disk files immediately
+      for (const item of files) {
+        if (item.path) await fs.promises.unlink(item.path).catch(() => {})
+      }
+      const err = new Error('One of the uploaded files is not a valid PDF document.')
+      err.statusCode = 400
+      throw err
+    }
+  }
+}
+
+async function saveDocuments(application_id, files, db = defaultDb, uploadedR2Keys = []) {
   if (!files || files.length === 0) return 0
+  const r2Bucket = getWorkerEnv()?.APPLICATIONS_BUCKET || null
+  if (isWorkers && !r2Bucket) {
+    const err = new Error('Private document storage is currently unavailable. Please try again later.')
+    err.statusCode = 503
+    throw err
+  }
   const saved = []
   for (const f of files) {
-    if (!(await assertRealPdf(f.path))) {
-      // Not actually a PDF: remove the bytes so nothing unauthorised is stored.
-      await fs.promises.unlink(f.path).catch(() => {})
-      throw new Error('One of the uploaded files is not a valid PDF document.')
+    const safeName = sanitizeFilename(f.originalname)
+    const bytes = await readUploadedBytes(f)
+    if (!bytes) {
+      throw new Error('Uploaded file bytes could not be read.')
     }
-    await run(
+
+    let storageBackend = 'local'
+    let filePath = f.path || ''
+    let fileData = null
+
+    if (r2Bucket) {
+      const r2Key = `applications/${application_id}/${crypto.randomUUID()}.pdf`
+      await r2Bucket.put(r2Key, bytes, {
+        httpMetadata: { contentType: 'application/pdf' },
+        customMetadata: { application_id, file_name: safeName },
+      })
+      uploadedR2Keys.push(r2Key)
+      storageBackend = 'r2'
+      filePath = r2Key
+    } else if (!f.path) {
+      storageBackend = 'postgres'
+      filePath = `db://${application_id}/${crypto.randomUUID()}.pdf`
+      fileData = bytes
+    }
+
+    await db.run(
       `INSERT INTO application_documents
-        (application_id, file_name, file_path, mime_type, size)
-       VALUES (?, ?, ?, ?, ?)`,
-      // The stored MIME type is fixed rather than echoed from the request.
-      [application_id, f.originalname, f.path, 'application/pdf', f.size],
+        (application_id, file_name, file_path, mime_type, size, storage_backend, file_data)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [application_id, safeName, filePath, 'application/pdf', f.size || bytes.length, storageBackend, fileData],
     )
     saved.push(f)
   }
   return saved.length
+}
+
+async function cleanupOrphanedUploads(files, uploadedR2Keys) {
+  const r2Bucket = getWorkerEnv()?.APPLICATIONS_BUCKET || null
+  if (r2Bucket && uploadedR2Keys.length > 0) {
+    await Promise.all(uploadedR2Keys.map((key) => r2Bucket.delete(key).catch(() => {})))
+  }
+  if (files && files.length > 0) {
+    await Promise.all(
+      files.filter((f) => f.path).map((f) => fs.promises.unlink(f.path).catch(() => {})),
+    )
+  }
 }
 
 /**
@@ -246,19 +372,58 @@ function isSafeText(value, maxLength, allowPunctuation = false) {
 
 // Public application submission (JSON or multipart with PDFs)
 router.post('/', upload.array('documents', 5), async (req, res) => {
+  const isEnabled = (getWorkerEnv()?.PUBLIC_APPLICATIONS_ENABLED ?? process.env.PUBLIC_APPLICATIONS_ENABLED) === 'true'
+  if (!isEnabled) {
+    return res.status(503).json({
+      error: 'Online loan applications will open soon. In the meantime, please contact our team via the Contact page or by phone.',
+      applications_disabled: true,
+    })
+  }
   try {
-    const { first, last, email, phone, amount, loanType, date, monthly, message } = req.body || {}
+    // Anti-spam honeypot check
+    if (req.body?.website && String(req.body.website).trim() !== '') {
+      return res.status(400).json({ error: 'Invalid submission.' })
+    }
+
+    // Per-IP rate limit
+    const ip = clientIp(req)
+    if (!allowApplicationSubmission(ip)) {
+      return res.status(429).json({
+        error: 'Too many applications submitted from your connection. Please wait before trying again.',
+      })
+    }
+
+    const { first, last, email, phone, amount, loanType, date, monthly, message, submissionToken } = req.body || {}
     const firstName = String(first ?? '').trim()
     const lastName = String(last ?? '').trim()
     const emailValue = String(email ?? '').trim()
     const phoneValue = String(phone ?? '').trim()
+    const messageValue = String(message ?? '').trim()
     const amountValue = Number(amount)
     const duration = Number(monthly)
     const today = new Date().toISOString().slice(0, 10)
     const applicationDate = String(date ?? '').trim() || today
 
-    if (!firstName || !lastName || !phoneValue) {
-      return res.status(400).json({ error: 'First name, last name and phone number are required.' })
+    const rawToken = String(submissionToken || req.headers['x-idempotency-key'] || '').trim()
+    const idempotencyKey = /^[a-zA-Z0-9_-]{8,64}$/.test(rawToken) ? rawToken : null
+
+    if (idempotencyKey) {
+      const existingByToken = await queryOne(
+        'SELECT application_id, status FROM loan_applications WHERE idempotency_key = ?',
+        [idempotencyKey],
+      )
+      if (existingByToken) {
+        return res.status(200).json({
+          success: true,
+          duplicate: true,
+          application_id: existingByToken.application_id,
+          message: 'Your application has already been received.',
+        })
+      }
+    }
+
+    if (!firstName || !lastName || !emailValue || !phoneValue) {
+      return res.status(400).json({ error: 'First name, last name, email address and phone number are required.' })
     }
     // This endpoint is anonymous and its input is later rendered inside the LMS
     // (reports, print views, staff screens). Reject markup and control
@@ -266,14 +431,18 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
     if (!isSafeText(firstName, 80) || !isSafeText(lastName, 80)) {
       return res.status(400).json({ error: 'Names may only contain letters, spaces, hyphens and apostrophes.' })
     }
-    if (message !== undefined && message !== null && !isSafeText(String(message), 2000, true)) {
+    // eslint-disable-next-line no-control-regex
+    if (emailValue.length > 255 || /[\u0000-\u001F\u007F<>]/.test(emailValue) || !EMAIL_RE.test(emailValue)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' })
+    }
+    if (messageValue && !isSafeText(messageValue, 2000, true)) {
       return res.status(400).json({ error: 'Your message contains unsupported characters.' })
     }
     if (!isValidRwPhone(phoneValue)) {
       return res.status(400).json({ error: 'Please enter a valid 9-digit phone number.' })
     }
-    if (!Number.isFinite(amountValue) || amountValue <= 0) {
-      return res.status(400).json({ error: 'Invalid loan amount.' })
+    if (!Number.isFinite(amountValue) || amountValue < 1000) {
+      return res.status(400).json({ error: 'Loan amount must be at least 1,000 RWF.' })
     }
     if (!loanType) return res.status(400).json({ error: 'Please select a loan type.' })
     if (!Number.isInteger(duration) || duration < 1) {
@@ -282,6 +451,16 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(applicationDate) || applicationDate > today) {
       return res.status(400).json({ error: 'Please provide a valid application date.' })
     }
+
+    // Fail safely in Workers if private R2 storage is unavailable
+    if (isWorkers && req.files?.length > 0 && !getWorkerEnv()?.APPLICATIONS_BUCKET) {
+      return res.status(503).json({
+        error: 'Document storage is temporarily unavailable. Please try again later.',
+      })
+    }
+
+    // Validate uploaded PDF bytes and total size before inserting the application
+    await validateUploadedFiles(req.files)
 
     const normalizedPhone = rwPhoneFull(phoneValue)
     let existingCustomer = null
@@ -303,55 +482,85 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
       return res.status(400).json({ error: `The repayment period cannot be more than ${productMaxDuration} months.` })
     }
 
+    // Prevent accidental double-submissions within 2 minutes for identical details
+    const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000)
+    const recentDuplicate = await queryOne(
+      `SELECT application_id FROM loan_applications
+       WHERE applicant_phone = ? AND loan_product_id = ? AND requested_amount = ? AND created_at > ?
+       ORDER BY id DESC LIMIT 1`,
+      [normalizedPhone, product.id, amountValue, twoMinutesAgo],
+    )
+    if (recentDuplicate) {
+      return res.status(409).json({
+        error: `A matching application (${recentDuplicate.application_id}) was just submitted. Please wait a moment before submitting again.`,
+        application_id: recentDuplicate.application_id,
+      })
+    }
+
     let application_id = ''
+    let docCount = 0
     for (let attempt = 0; attempt < 5; attempt++) {
-      const maxApp = await queryOne(
-        `SELECT COALESCE(MAX(CAST(SUBSTRING(application_id, 5) AS UNSIGNED)), 0) AS n
-         FROM loan_applications`,
-      )
-      const candidateId = genId('APP', Number(maxApp.n))
+      const uploadedR2Keys = []
       try {
-        await run(
-          `INSERT INTO loan_applications
-            (application_id, customer_id, loan_product_id, requested_amount, duration, purpose,
-             application_date, status, applicant_first_name, applicant_last_name,
-             applicant_email, applicant_phone)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
-          [
-            candidateId,
-            existingCustomer?.id || null,
-            product.id,
-            amountValue,
-            duration,
-            String(message ?? '').trim() || null,
-            applicationDate,
-            firstName,
-            lastName,
-            emailValue || null,
-            normalizedPhone,
-          ],
-        )
-        application_id = candidateId
+        const result = await withTransaction(async (tx) => {
+          const maxApp = await tx.queryOne(
+            `SELECT COALESCE(MAX(CAST(SUBSTRING(application_id, 5) AS UNSIGNED)), 0) AS n
+             FROM loan_applications`,
+          )
+          const candidateId = genId('APP', Number(maxApp.n))
+          await tx.run(
+            `INSERT INTO loan_applications
+              (application_id, customer_id, loan_product_id, requested_amount, duration, purpose,
+               application_date, status, applicant_first_name, applicant_last_name,
+               applicant_email, applicant_phone, idempotency_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+            [
+              candidateId,
+              existingCustomer?.id || null,
+              product.id,
+              amountValue,
+              duration,
+              messageValue || null,
+              applicationDate,
+              firstName,
+              lastName,
+              emailValue || null,
+              normalizedPhone,
+              idempotencyKey,
+            ],
+          )
+          const savedDocs = await saveDocuments(candidateId, req.files, tx, uploadedR2Keys)
+          return { application_id: candidateId, docCount: savedDocs }
+        })
+        application_id = result.application_id
+        docCount = result.docCount
         break
       } catch (error) {
-        if (error?.code !== 'ER_DUP_ENTRY' || attempt === 4) throw error
+        await cleanupOrphanedUploads(
+          error?.code === '23505' && attempt < 4 ? [] : req.files,
+          uploadedR2Keys,
+        )
+        if (error?.code === '23505' && idempotencyKey) {
+          const dup = await queryOne(
+            'SELECT application_id FROM loan_applications WHERE idempotency_key = ?',
+            [idempotencyKey],
+          )
+          if (dup) {
+            await cleanupOrphanedUploads(req.files, [])
+            return res.status(200).json({
+              success: true,
+              duplicate: true,
+              application_id: dup.application_id,
+              message: 'Your application has already been received.',
+            })
+          }
+        }
+        if (error?.code !== '23505' || attempt === 4) throw error
       }
     }
     if (!application_id) {
+      await cleanupOrphanedUploads(req.files, [])
       return res.status(500).json({ error: 'Could not allocate an application reference. Please try again.' })
-    }
-
-    let docCount = 0
-    try {
-      docCount = await saveDocuments(application_id, req.files)
-    } catch (documentError) {
-      // Keep the application itself: staff can still review the request and ask
-      // for the documents again, and the rejected files are already deleted.
-      await writeAudit({
-        action: 'APPLICATION_DOCUMENT_REJECTED',
-        description: `Document rejected for application ${application_id}: ${documentError.message}`,
-        relatedRecord: `application:${application_id}`,
-      })
     }
 
     await writeAudit({
@@ -359,6 +568,36 @@ router.post('/', upload.array('documents', 5), async (req, res) => {
       description: `Website application ${application_id} for ${applicantName}${docCount ? ` with ${docCount} document(s)` : ''}`,
       relatedRecord: `application:${application_id}`,
     })
+
+    // Non-blocking customer & staff notifications (never fail or duplicate an already-saved application)
+    try {
+      await sendApplicationConfirmationEmail({
+        toEmail: emailValue,
+        applicantName,
+        applicationId: application_id,
+        productName: product.name,
+        applicationDate,
+      })
+
+      const staffRows = await queryAll(
+        `SELECT email FROM users
+         WHERE role IN ('super_admin', 'manager', 'loan_officer')
+           AND status = 'active'
+           AND email IS NOT NULL`,
+      )
+      const staffEmails = staffRows.map((r) => r.email).filter(Boolean)
+      const fallbackEmail = getWorkerEnv()?.EMAIL_REPLY_TO || process.env.EMAIL_REPLY_TO || 'adele1company@gmail.com'
+      const notifyList = staffEmails.length > 0 ? staffEmails : [fallbackEmail]
+      await sendStaffNewApplicationEmail({
+        toEmails: notifyList,
+        applicationId: application_id,
+        productName: product.name,
+        applicationDate,
+        documentCount: docCount,
+      })
+    } catch {
+      // Email failure must never affect the saved application
+    }
 
     res.status(201).json({
       success: true,
@@ -384,7 +623,10 @@ router.get('/documents', requireAuth, requireRole(...DOCUMENT_ROLES), async (req
       return res.status(400).json({ error: 'application_id is required.' })
 
     const rows = await queryAll(
-      'SELECT * FROM application_documents WHERE application_id = ? ORDER BY uploaded_at DESC',
+      `SELECT id, application_id, file_name, file_path, mime_type, size, storage_backend, uploaded_at
+       FROM application_documents
+       WHERE application_id = ?
+       ORDER BY uploaded_at DESC`,
       [application_id],
     )
     res.json({ documents: rows })
@@ -402,8 +644,30 @@ router.get('/documents/:id/file', requireAuth, requireRole(...DOCUMENT_ROLES), a
     )
     if (!doc) return res.status(404).json({ error: 'Document not found.' })
 
-    // Defence in depth: never stream a path that escapes the upload directory,
-    // even if a stored path were ever tampered with.
+    res.setHeader('Content-Type', 'application/pdf')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.file_name)}"`)
+
+    if (doc.storage_backend === 'r2') {
+      const r2Bucket = getWorkerEnv()?.APPLICATIONS_BUCKET || null
+      if (!r2Bucket) {
+        return res.status(503).json({ error: 'Document storage bucket is not configured.' })
+      }
+      const obj = await r2Bucket.get(doc.file_path)
+      if (!obj) return res.status(404).json({ error: 'Document not found in storage.' })
+      const ab = await obj.arrayBuffer()
+      return res.send(Buffer.from(ab))
+    }
+
+    if (doc.storage_backend === 'postgres' || doc.file_data) {
+      if (!doc.file_data) {
+        return res.status(404).json({ error: 'Document content is missing.' })
+      }
+      return res.send(Buffer.isBuffer(doc.file_data) ? doc.file_data : Buffer.from(doc.file_data))
+    }
+
+    // Local filesystem fallback (Node.js development)
     const resolved = path.resolve(doc.file_path)
     if (!resolved.startsWith(path.resolve(UPLOAD_DIR) + path.sep)) {
       return res.status(400).json({ error: 'Invalid document path.' })
@@ -413,14 +677,6 @@ router.get('/documents/:id/file', requireAuth, requireRole(...DOCUMENT_ROLES), a
       return res.status(404).json({ error: 'File is missing on the server.' })
     }
 
-    // Never trust the stored MIME type: it came from the uploader's multipart
-    // headers. Serving an attacker-supplied text/html inline would execute in
-    // the app origin, so the response type is fixed and the file is an
-    // attachment with scripting disabled.
-    res.setHeader('Content-Type', 'application/pdf')
-    res.setHeader('X-Content-Type-Options', 'nosniff')
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.file_name)}"`)
     fs.createReadStream(resolved).pipe(res)
   } catch (e) {
     handleError(res, e)
