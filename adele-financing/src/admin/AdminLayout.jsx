@@ -25,7 +25,10 @@ function AdminLayout() {
   const [loggingOut, setLoggingOut] = useState(false)
   const [pendingApps, setPendingApps] = useState(0)
 
-  const items = navItemsFor(user?.role)
+  // Hide these sidebar links without changing route access or financial permissions.
+  const items = navItemsFor(user?.role).filter(
+    (item) => item.to !== '/admin/loans' && item.to !== '/admin/repayments',
+  )
 
   useEffect(() => {
     if (!canAccess(user?.role, '/admin/loan-applications')) return
